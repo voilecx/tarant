@@ -12,7 +12,7 @@ end to end, and stays out of your way.
 
 ```toml
 [dependencies]
-tarant = "0.4"
+tarant = "0.5"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -51,20 +51,20 @@ name-addressed spaces. `tarant` is written against the 3.x protocol and the
 
 - **One connection, many requests.** A `Client` is a cheap handle onto a
   background task that owns the socket. Requests are pipelined and matched to
-  replies by their `sync`, so concurrent callers never queue behind one
-  another. Clone the `Client` instead of opening more connections.
+  replies by their `sync`. Clone the `Client` to share that connection;
+  bounded queues apply backpressure rather than buffering unlimited work.
 - **Types at the boundary.** A tuple is anything `serde` turns into a
-  MessagePack array: a struct, a tuple, a `Vec`. Keys, call arguments and
-  update operations are checked by the compiler before a byte reaches the wire.
+  MessagePack array: a struct, a tuple, a `Vec`. Use `NamedArg(options)` to
+  pass a struct as one named Lua table. `call` and `eval` decode the entire
+  return list: use `(T,)` for a single result, not `T`.
 - **Errors you can branch on.** A rejection arrives as `ServerError` carrying
   the numeric `ErrorCode` and the full error stack. Match on
   `ErrorCode::TUPLE_FOUND`, never on a message string.
 - **Reconnects that keep their promises.** A dropped link is re-established
   with backoff and jitter, the handshake replayed and every watcher
   re-subscribed; a `box.shutdown` announcement drains in-flight requests and
-  reconnects cleanly. Requests that were in flight fail with `Error::Closed`,
-  because the client cannot know whether the server ran them, and a request
-  whose caller already timed out never reaches the wire.
+  reconnects. A lost in-flight request is not replayed: the server may have
+  executed it. A lost commit reply leaves the transaction outcome unknown.
 - **Nothing unsafe, nothing hidden.** `#![forbid(unsafe_code)]`, every public
   item documented, clippy `pedantic` and `nursery` clean under the lint
   table in `Cargo.toml`.
@@ -75,7 +75,7 @@ name-addressed spaces. `tarant` is written against the 3.x protocol and the
 |---|---|
 | CRUD | `insert`, `replace`, `upsert`, `get`, `select`, `update`, `delete`, typed through `serde` |
 | Indexes | primary and secondary by name, every iterator type |
-| Pagination | cursor-based (`IPROTO_POSITION`), correct under concurrent writes |
+| Pagination | cursor-based (`IPROTO_POSITION`), not a snapshot |
 | Procedures | `call` and `eval` with typed arguments and returns |
 | Transactions | streams, `begin`/`commit`/`rollback`, isolation levels, server-side timeout, rollback on drop |
 | Watchers | `box.broadcast` subscriptions that survive reconnects, plus `watch_once` |
@@ -86,9 +86,9 @@ name-addressed spaces. `tarant` is written against the 3.x protocol and the
 
 ## Cursor pagination
 
-Walking a whole space with `offset` is wrong the moment anything else writes
-to it. `page()` returns a cursor the server resolves against the index, so
-rows are neither skipped nor repeated:
+Unlike an offset, a cursor resumes at a position in index order. Reuse it
+with the same space, index, iterator and key. If another writer moves a row
+across that position by changing its sort key, it can be skipped or repeated:
 
 ```rust
 use serde::Deserialize;
@@ -105,7 +105,7 @@ async fn drain(client: &Client) -> tarant::Result<()> {
     let mut cursor: Option<String> = None;
     loop {
         let mut select = events.select(()).iterator(Iter::All).limit(500);
-        if let Some(position) = &cursor {
+        if let Some(position) = cursor {
             select = select.after(position);
         }
         let page = select.page().await?;
@@ -114,6 +114,9 @@ async fn drain(client: &Client) -> tarant::Result<()> {
         }
         // ... process page.rows ...
         cursor = page.position;
+        if cursor.is_none() {
+            break;
+        }
     }
     Ok(())
 }
@@ -132,26 +135,32 @@ async fn transfer(client: &Client) -> tarant::Result<()> {
         .timeout(Duration::from_secs(5)))
         .await?;
 
-    // ... requests on `tx`, executed strictly in order ...
+    let mut rows = tx.space::<(u64, String)>("users");
+    rows.insert(&(1, "ann".into())).await?;
 
     tx.commit().await
 }
 ```
 
-Dropping the stream mid-transaction sends a rollback, so an abandoned
-transaction does not hold locks until its timeout.
+Use `tx.space()`, not `client.space()`, for transactional DML. Stream
+operations take `&mut self`; await them sequentially. Dropping a stream is a
+best-effort rollback on its original connection, not a commit guarantee.
+Do not mix raw transaction control in Lua or SQL with managed `begin`.
+A raw stream stays pinned until rollback or drop.
 
-A transaction lives and dies with its connection. If the link drops and is
-re-established, the server has already rolled the transaction back: every
-further request on that stream — including `commit` — fails with
-`Error::Closed` instead of running outside the transaction.
+After a failed or cancelled operation, roll back or discard the stream.
+A lost link invalidates its transactions. If `commit()` is cancelled or
+returns `Error::TransactionOutcomeUnknown`, reconcile the operation using
+an application identifier. Neither a retry nor a subsequent rollback
+establishes the outcome of an earlier commit.
 
 Interactive transactions need the server's MVCC transaction manager
 (`database.use_mvcc_engine: true`). Without it, any DML inside a transaction
 aborts it with `TRANSACTION_YIELD`.
 
 A transaction can also be **synchronous** with `TxOptions::new().synchronous()`
-(Tarantool 3.3+): the commit waits for a quorum of replicas to confirm it.
+(advertised since Tarantool 3.2). The synchronous queue needs an owner,
+including on a standalone node. A fully local write cannot be synchronous.
 
 ## SQL
 
@@ -181,8 +190,12 @@ async fn report(client: &Client) -> tarant::Result<()> {
 }
 ```
 
-A plain value fills the next `?`; a `Named` fills a `:name`. Prepared
-statements survive a reconnect: the next use re-prepares transparently.
+A plain value binds at its absolute one-based argument position. For
+`SELECT ?, :x`, pass `(9, Named("x", 7))`, not the reverse. Named values
+can trade places with other named values. Prepared statements reject slot
+collisions. Identical preparations share one registration per client. Only
+use a statement with its own client or clones. After reconnect the next use
+re-prepares; a changed result or parameter description requires a new handle.
 
 ## Field types
 
@@ -204,13 +217,24 @@ struct Order {
 }
 ```
 
-They parse from strings, compare and hash by value, and — behind Cargo
-features — convert to and from the crates you already use.
+`Uuid` and `Decimal` parse from strings. For composite keys and tuple
+fields, convert external UUIDs to `tarant::Uuid` or use the `uuid` feature's
+`#[serde(with = "tarant::types::uuid_serde")]` field adapter. An external
+`uuid::Uuid` is converted automatically only as a standalone scalar key or
+argument; inside a tuple its ordinary serde encoding is binary.
+
+For byte-preserving migrations, use `select(...).raw()`, `get_raw`,
+`insert_raw` and `replace_raw` with `RawTuple`. Round-tripping invalid UTF-8
+through `Value` can turn MessagePack strings into binary values.
+`insert_arrow` requires an Arrow-enabled server and a compatible engine;
+the protocol feature alone is not enough. Supply exactly one record batch.
 
 ## Watchers
 
 A watcher holds the latest value broadcast for a key and wakes when it
-changes. It survives reconnects: the client re-subscribes for you.
+changes. It survives reconnects to a compatible server. New subscribers
+wait for the current generation's first event. `watch_once::<T>` returns
+`Option<T>`: `None` means the key is missing.
 
 ```rust
 use tarant::Client;
@@ -255,13 +279,20 @@ session ends. A reconnect opens a new session, so tasks taken before a
 dropped link go back to `ready`, and a later `ack` on them fails with
 "Task was not taken". If acks must survive reconnects, use the queue's
 shared-session protocol: `queue.cfg{ttr = N}`, keep the UUID from
-`queue.identify()` (a 16-byte binary — send it back as `Value::Binary`),
-and re-identify after each reconnect.
+`queue.identify()` and re-identify after each reconnect. The UUID is a
+16-byte Lua string. On 3.x, expose it as `require('varbinary').new(id)`
+for transport, and use a server wrapper calling `queue.identify(tostring(bin))`
+when sending it back as `Value::Binary`. Direct binary arguments normally
+arrive as `varbinary`, not the string required by `uuid.frombin`.
 
 ## Timeouts and keepalive
 
-Every request honours `ConnectOptions::request_timeout`; on timeout the
-reply is dropped and the request never reaches the server late.
+`ConnectOptions::request_timeout` includes waiting for admission, the reply,
+and push consumption. Expired requests still waiting for dispatch are skipped.
+Once buffered for the socket, a write can execute even after a timeout.
+Only retry idempotent operations. Configure `max_in_flight` (default 4096)
+and `max_queued_bytes` (default 64 MiB, also the maximum individual encoded
+request). These budgets exclude responses and callers waiting for admission.
 `ConnectOptions::keepalive(interval)` sends `IPROTO_PING` when a link has
 been silent for `interval`, and drops it as dead after a second silent
 interval — useful behind load balancers, but a server whose TX thread is
@@ -272,10 +303,13 @@ lower it when the server is not fully trusted.
 ## Compatibility
 
 **Tarantool 3.0 and later.** The client addresses spaces and indexes by name,
-which the protocol gained in 3.0, so there is no schema fetch and no id cache
-to go stale. Against 2.10–2.11, `call`, `eval`, transactions and watchers still
-work; `Client::server_info()` reports what the handshake negotiated. CI runs
-the integration suite against 3.0 and 3.8.
+which the protocol gained in 3.0. `get` requires a complete primary key;
+the first lookup per schema reads `_vspace` and `_vindex` to distinguish
+an exact key from a TREE prefix. Use `select` for prefixes. Compare
+`Client::schema_token()` rather than a version alone across reconnects.
+Against 2.10–2.11, `call`, `eval`, transactions and watchers still work;
+`Client::server_info()` reports the initial handshake. CI runs the full
+integration suite against 3.0 and 3.8.
 
 `box.session.push()` is deprecated in Tarantool 3.0 and later. The push API
 remains available for legacy stored procedures; new server code should use
@@ -314,8 +348,9 @@ docker compose up --wait
 TARANT_TEST_ADDR=tarantool://tarant:tarant@127.0.0.1:3301 cargo test
 ```
 
-Without `TARANT_TEST_ADDR` the integration tests skip and the suite still
-passes.
+Use a dedicated instance per run. `TARANT_TEST_DISPOSABLE=1` opts into the
+standalone leadership test. `TARANT_TEST_QUEUE=1` requires the Lua queue
+module instead of skipping it. Without `TARANT_TEST_ADDR` the live tests skip.
 
 ## License
 

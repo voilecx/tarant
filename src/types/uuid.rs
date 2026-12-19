@@ -12,7 +12,9 @@ use crate::iproto::ext::UUID;
 ///
 /// This is what a `uuid` field must hold: a plain 16-byte binary or a string
 /// would be rejected by the server. With the `uuid` feature it converts to
-/// and from a `uuid::Uuid` in both directions.
+/// and from a `uuid::Uuid` in both directions. For nested `uuid::Uuid` fields,
+/// use `#[serde(with = "tarant::types::uuid_serde")]`; the external type's own
+/// serializer emits binary data, not `MP_UUID`.
 ///
 /// ```
 /// use tarant::Uuid;
@@ -142,10 +144,9 @@ impl Serialize for Uuid {
 
 impl<'de> Deserialize<'de> for Uuid {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let payload = ext::deserialize_tagged(d, UUID, "a uuid")?;
-        <[u8; 16]>::try_from(payload.as_slice())
-            .map(Self)
-            .map_err(|_| serde::de::Error::custom("MP_UUID payload is not 16 bytes"))
+        ext::deserialize_tagged(d, UUID, "a uuid", |payload| {
+            <[u8; 16]>::try_from(payload).map(Self).map_err(|_| "MP_UUID payload is not 16 bytes")
+        })
     }
 }
 
@@ -182,6 +183,30 @@ impl From<Uuid> for uuid::Uuid {
     }
 }
 
+/// Encode an external `uuid::Uuid` field as `MP_UUID` instead of binary data.
+///
+/// ```
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Row {
+///     #[serde(with = "tarant::types::uuid_serde")]
+///     id: uuid::Uuid,
+/// }
+/// ```
+#[cfg(feature = "uuid")]
+pub mod uuid_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialize a `uuid::Uuid` as a Tarantool extension.
+    pub fn serialize<S: Serializer>(value: &uuid::Uuid, s: S) -> Result<S::Ok, S::Error> {
+        super::Uuid::from(*value).serialize(s)
+    }
+
+    /// Deserialize only a correctly tagged 16-byte `MP_UUID` extension.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<uuid::Uuid, D::Error> {
+        super::Uuid::deserialize(d).map(Into::into)
+    }
+}
+
 /// The text or payload was not a UUID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UuidError;
@@ -211,6 +236,25 @@ mod tests {
         let back: Uuid = rmp_serde::from_slice(&expected).unwrap();
         assert_eq!(back, id);
         assert_eq!(back.to_string(), TEXT);
+    }
+
+    #[cfg(feature = "uuid")]
+    #[test]
+    fn external_field_uses_the_extension_in_both_directions() {
+        #[derive(Serialize, Deserialize)]
+        struct Row {
+            #[serde(with = "crate::types::uuid_serde")]
+            id: uuid::Uuid,
+        }
+
+        let id: uuid::Uuid = TEXT.parse().unwrap();
+        let encoded = rmp_serde::to_vec(&Row { id }).unwrap();
+        assert_eq!(encoded, rmp_serde::to_vec(&(Uuid::from(id),)).unwrap());
+        assert_eq!(rmp_serde::from_slice::<Row>(&encoded).unwrap().id, id);
+        assert!(rmp_serde::from_slice::<Row>(&rmp_serde::to_vec(&(id,)).unwrap()).is_err());
+        let mut wrong_tag = encoded;
+        wrong_tag[2] = 4; // same length as a long datetime
+        assert!(rmp_serde::from_slice::<Row>(&wrong_tag).is_err());
     }
 
     #[test]

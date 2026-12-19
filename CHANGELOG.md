@@ -6,6 +6,44 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-19
+
+### Changed
+
+- Breaking: stream requests take `&mut self`. Use `tx.space()` for typed
+  transactional CRUD. Don't mix managed transactions with SQL/Lua boundaries.
+  Roll back or discard a failed stream. Reconcile an unknown commit outcome
+  independently; never retry commit to infer whether a write succeeded.
+- Breaking: `watch_once::<T>` returns `Option<T>`, `Exec::autoincrement_ids`
+  contains `i64`, and `Error::Encode` shares its source through `Arc`.
+- Breaking: use `Value::try_from` for datetime and interval values. Invalid
+  or lossy server representations are rejected. Very large decimals may
+  display in exponent notation.
+- `get` rejects incomplete primary keys and checks arity via the filtered
+  schema views. Select limits and offsets must fit in `u32`. `Iter::All`
+  ignores the key. Arrow input must contain exactly one record batch.
+- Requests wait for admission within their timeout. Defaults: 4096 outstanding
+  requests and 64 MiB of queued request data; configure `max_in_flight` and
+  `max_queued_bytes` for larger workloads. Zero timeouts are invalid.
+
+### Added
+
+- `RawTuple` for lossless tuple transfers, `NamedArg` for Lua tables,
+  `types::uuid_serde` for external UUID fields, prefix iterators and
+  linearizable isolation on compatible servers.
+- `Client::schema_token()` for cache invalidation across reconnects.
+
+### Fixed
+
+- Pin transactions and statements to the right connection, share duplicate
+  preparations and reject conflicting prepared bindings and foreign statements.
+- Reset keepalive after reconnect, restore subscriptions without stale initial
+  values, bound shutdown and preserve push calls when their client is dropped.
+- Negotiate features on early Tarantool 2.10 releases, preserve error codes
+  and signed sequence IDs, and decode SQL column spans correctly.
+- Correct decimal, leap second, offset and interval boundary conversions.
+  Reduce temporary allocations for updates, field types and SQL metadata.
+
 ## [0.4.0] — 2026-11-22
 
 ### Fixed
@@ -177,7 +215,8 @@ First release.
 - Automatic reconnection with backoff: the handshake is replayed and every
   watcher re-subscribed.
 
-[Unreleased]: https://github.com/voilecx/tarant/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/voilecx/tarant/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/voilecx/tarant/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/voilecx/tarant/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/voilecx/tarant/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/voilecx/tarant/compare/v0.2.0...v0.2.1

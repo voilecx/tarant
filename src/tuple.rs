@@ -22,12 +22,21 @@ mod sealed {
 
 pub(crate) use sealed::ArrayLike;
 
-/// A lookup key: one or more field values, in index order.
+/// A lookup key: field values in index order.
 ///
-/// Implemented for scalars (a single-field key), tuples up to eight fields,
-/// arrays, slices and `Vec`s of serialisable values, and [`Value`]. The unit
-/// type `()` is the empty key, which every iterator except `Eq`/`Req`
-/// accepts to mean "from the start".
+/// A scalar is a single-field key. Tuples of up to eight fields, arrays,
+/// slices and `Vec`s supply the fields in order. `()` and empty sequences
+/// encode an empty key, useful for a full scan with `select(())`. Whether
+/// empty or partial keys are valid depends on the operation and index.
+///
+/// A [`Value::Array`] supplies the whole key; any other [`Value`] is one
+/// field. Wrap an array in a singleton tuple `(array,)` to send one array
+/// field. `Value` is not byte-preserving: strings containing invalid UTF-8
+/// can be re-encoded as binary.
+///
+/// With the `uuid` feature, a standalone `uuid::Uuid` is sent as `MP_UUID`.
+/// Inside a tuple, array or other container its own Serde implementation
+/// sends binary instead. Use [`Uuid`] there, e.g. `(tenant, Uuid::from(id))`.
 ///
 /// A `Vec<u8>`/`&[u8]` is a key of N integer fields — `serde` encodes
 /// bytes as an array — not one `varbinary` field. For that, use
@@ -42,11 +51,17 @@ pub(crate) use sealed::ArrayLike;
 /// ```
 pub trait Key: ArrayLike {}
 
-/// Arguments of a stored-procedure call or a Lua `eval`.
+/// Arguments of a stored-procedure call, Lua `eval` or SQL statement.
 ///
 /// Same shapes as [`Key`]: `()` for no arguments, a tuple for several, a
-/// scalar for one. A Lua table argument is a map: a `struct`, a
-/// `BTreeMap`, or [`Value::Map`].
+/// scalar for one. [`Value::Array`] supplies the entire argument list;
+/// `(array,)` passes one array. With the `uuid` feature, only a standalone
+/// `uuid::Uuid` is converted to `MP_UUID`; use [`Uuid`] for nested values.
+///
+/// A plain struct or map is not an argument list. `(options,)` encodes a
+/// struct with named fields as a positional array. For a Lua table with
+/// string keys, use [`NamedArg`] directly, `(map,)` with a `BTreeMap`,
+/// or [`Value::Map`].
 ///
 /// An explicit `nil` is not an absent argument. `Value::Nil` arrives as
 /// `box.NULL`, which Lua treats as a *present, truthy* value, so code like
@@ -56,6 +71,34 @@ pub trait Args: ArrayLike {}
 
 impl<T: ArrayLike + ?Sized> Key for T {}
 impl<T: ArrayLike + ?Sized> Args for T {}
+
+/// Pass one argument, encoding structs with named fields as Lua tables.
+///
+/// Use this directly as the argument list, not inside a tuple. Nested
+/// structs also retain their field names. Tuples remain positional.
+///
+/// ```no_run
+/// # async fn example(client: &tarant::Client) -> tarant::Result<()> {
+/// use tarant::NamedArg;
+///
+/// #[derive(serde::Serialize)]
+/// struct Options { limit: u32 }
+///
+/// let args = NamedArg(Options { limit: 5 });
+/// let (limit,): (u32,) = client.eval("local opts = ...; return opts.limit", args).await?;
+/// assert_eq!(limit, 5);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedArg<T>(pub T);
+
+impl<T: Serialize> ArrayLike for NamedArg<T> {
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<()> {
+        buf.push(0x91);
+        rmp_serde::encode::write_named(buf, &self.0).map_err(crate::error::Error::encode)
+    }
+}
 
 impl ArrayLike for () {
     fn encode(&self, buf: &mut Vec<u8>) -> Result<()> {
@@ -95,15 +138,10 @@ impl<T: ArrayLike + ?Sized> ArrayLike for &T {
 impl ArrayLike for Value {
     /// An array is sent as-is; any other value becomes a single-field key.
     fn encode(&self, buf: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::Array(_) => {
-                rmpv::encode::write_value(buf, self).map_err(crate::error::Error::encode)
-            }
-            other => {
-                buf.push(0x91);
-                rmpv::encode::write_value(buf, other).map_err(crate::error::Error::encode)
-            }
+        if !matches!(self, Self::Array(_)) {
+            buf.push(0x91);
         }
+        rmpv::encode::write_value(buf, self).map_err(crate::error::Error::encode)
     }
 }
 
@@ -181,6 +219,34 @@ mod tests {
     fn value_arrays_pass_through_and_scalars_wrap() {
         let arr = Value::Array(vec![Value::from(1)]);
         assert_eq!(decoded(&arr), arr);
+        assert_eq!(decoded(&(&arr,)), Value::Array(vec![arr]));
         assert_eq!(decoded(&Value::from("x")), Value::Array(vec![Value::from("x")]));
+        assert_eq!(decoded(&Value::Nil), Value::Array(vec![Value::Nil]));
+        assert_eq!(decoded(&Value::Array(vec![])), decoded(&()));
+    }
+
+    #[test]
+    fn named_argument_preserves_struct_fields_without_changing_tuple_encoding() {
+        #[derive(Serialize)]
+        struct Options {
+            limit: u32,
+        }
+
+        let options = Options { limit: 5 };
+        let table = Value::Map(vec![(Value::from("limit"), Value::from(5))]);
+        assert_eq!(decoded(&NamedArg(&options)), Value::Array(vec![table.clone()]));
+        assert_eq!(decoded(&table), Value::Array(vec![table]));
+        assert_eq!(decoded(&(options,)), Value::Array(vec![Value::Array(vec![Value::from(5)])]));
+    }
+
+    #[cfg(feature = "uuid")]
+    #[test]
+    fn external_uuid_conversion_only_applies_to_scalars() {
+        let bytes = [0x42; 16];
+        let id = ::uuid::Uuid::from_bytes(bytes);
+        let extension = Value::Ext(crate::iproto::ext::UUID, bytes.to_vec());
+        assert_eq!(decoded(&id), Value::Array(vec![extension.clone()]));
+        assert_eq!(decoded(&(id,)), Value::Array(vec![Value::Binary(bytes.to_vec())]));
+        assert_eq!(decoded(&(7, Uuid::from(id))), Value::Array(vec![Value::from(7), extension]));
     }
 }

@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmpv::Value;
@@ -49,11 +50,27 @@ pub enum Error {
 
     /// A request argument could not be turned into `MessagePack`.
     #[error("failed to encode request: {0}")]
-    Encode(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+    Encode(#[source] Arc<dyn std::error::Error + Send + Sync + 'static>),
 
     /// The response was valid `MessagePack`, but not the shape the caller asked for.
     #[error("failed to decode response: {0}")]
     Decode(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+
+    /// An option or request argument violates a client-side precondition.
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
+
+    /// The server may have committed or rolled back. Do not retry the commit.
+    #[error("transaction outcome unknown; reconcile before retrying")]
+    TransactionOutcomeUnknown,
+
+    /// The stream cannot safely accept further operations in this transaction.
+    #[error("transaction is no longer usable; roll back or drop the stream")]
+    TransactionAborted,
+
+    /// A statement and its target stream must belong to the same client.
+    #[error("prepared statement belongs to a different connection")]
+    WrongConnection,
 
     /// The connection is gone and will not come back for this request.
     #[error("connection closed")]
@@ -88,7 +105,7 @@ impl Error {
     }
 
     pub(crate) fn encode(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Encode(Box::new(source))
+        Self::Encode(Arc::new(source))
     }
 
     pub(crate) fn decode(source: impl std::error::Error + Send + Sync + 'static) -> Self {
@@ -210,10 +227,14 @@ impl ErrorCode {
     pub const NO_SUCH_USER: Self = Self(45);
     /// `ER_CREDS_MISMATCH`: wrong password.
     pub const CREDS_MISMATCH: Self = Self(47);
+    /// `ER_UNKNOWN_REQUEST_TYPE`: request not implemented by this server.
+    pub const UNKNOWN_REQUEST_TYPE: Self = Self(48);
     /// `ER_TIMEOUT`.
     pub const TIMEOUT: Self = Self(78);
     /// `ER_TRANSACTION_CONFLICT`: MVCC conflict, the transaction should be retried.
     pub const TRANSACTION_CONFLICT: Self = Self(97);
+    /// `ER_NO_SUCH_INDEX_NAME`: index lookup by name failed.
+    pub const NO_SUCH_INDEX_NAME: Self = Self(148);
     /// `ER_NO_SUCH_FIELD_NAME_IN_SPACE`: a JSON path or update named an unknown field.
     pub const NO_SUCH_FIELD_NAME_IN_SPACE: Self = Self(153);
     /// `ER_SQL_EXECUTE`: the SQL statement failed while running.
@@ -224,6 +245,10 @@ impl ErrorCode {
     pub const WRONG_QUERY_ID: Self = Self(211);
     /// `ER_SYNC_QUORUM_TIMEOUT`: a synchronous transaction did not reach a quorum in time.
     pub const SYNC_QUORUM_TIMEOUT: Self = Self(216);
+    /// `ER_SYNC_QUEUE_UNCLAIMED`: no owner of the synchronous queue.
+    pub const SYNC_QUEUE_UNCLAIMED: Self = Self(227);
+    /// `ER_TRANSACTION_TIMEOUT`: the server aborted the transaction on timeout.
+    pub const TRANSACTION_TIMEOUT: Self = Self(231);
 
     /// The raw number.
     pub const fn as_u32(self) -> u32 {

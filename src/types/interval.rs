@@ -21,6 +21,11 @@ use crate::iproto::ext::INTERVAL;
 /// assert_eq!(span.to_string(), "+1 years, 200 months, -77 days");
 /// assert_eq!(span.days, -77);
 /// ```
+///
+/// Arithmetic saturates each `i64` independently. Encoding with serde or
+/// `Value::try_from(span)` fails if years, months, weeks or nanoseconds do
+/// not fit in an `i32`, or if days, hours, minutes or seconds cannot be
+/// represented exactly by the server's `f64` fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Interval {
     /// Years.
@@ -82,15 +87,37 @@ impl Adjust {
 }
 
 /// Field ids on the wire, in the order Tarantool defines them.
-const YEAR: u64 = 0;
-const MONTH: u64 = 1;
-const WEEK: u64 = 2;
-const DAY: u64 = 3;
-const HOUR: u64 = 4;
-const MINUTE: u64 = 5;
-const SECOND: u64 = 6;
-const NANOSECOND: u64 = 7;
-const ADJUST: u64 = 8;
+const YEAR: u8 = 0;
+const MONTH: u8 = 1;
+const WEEK: u8 = 2;
+const DAY: u8 = 3;
+const HOUR: u8 = 4;
+const MINUTE: u8 = 5;
+const SECOND: u8 = 6;
+const NANOSECOND: u8 = 7;
+const ADJUST: u8 = 8;
+
+/// One count and up to nine pairs of a byte id and a `MessagePack` integer.
+pub(super) const MAX_PAYLOAD: usize = 1 + 9 * (1 + 9);
+
+fn check_field(id: u8, value: i64) -> Result<(), IntervalError> {
+    match id {
+        YEAR | MONTH | WEEK | NANOSECOND if i32::try_from(value).is_err() => {
+            Err(IntervalError("years, months, weeks and nanoseconds must fit in i32"))
+        }
+        DAY | HOUR | MINUTE | SECOND => {
+            // Ignore powers of two: even above 2^53 some integers are exact.
+            // A cast back to i64 would incorrectly accept i64::MAX by saturation.
+            let magnitude = value.unsigned_abs();
+            let width = u64::BITS - magnitude.leading_zeros();
+            if width.saturating_sub(magnitude.trailing_zeros()) > f64::MANTISSA_DIGITS {
+                return Err(IntervalError("time unit loses precision in an f64"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 impl Interval {
     /// No time at all.
@@ -167,7 +194,7 @@ impl Interval {
     }
 
     /// Every unit with its wire id and display name.
-    const fn fields(&self) -> [(u64, i64, &'static str); 8] {
+    const fn fields(&self) -> [(u8, i64, &'static str); 8] {
         [
             (YEAR, self.years, "years"),
             (MONTH, self.months, "months"),
@@ -183,35 +210,37 @@ impl Interval {
     /// The `MP_INTERVAL` payload: a count, then `(field id, value)` pairs for
     /// every non-zero unit. `adjust` is written unless it is `Excess`, which
     /// is what an absent field means to the server.
-    pub(crate) fn to_payload(self) -> Vec<u8> {
-        let fields = self.fields();
-        let present = fields.iter().filter(|(_, value, _)| *value != 0).count()
-            + usize::from(self.adjust != Adjust::Excess);
-        let mut out = Vec::with_capacity(2 + present * 10);
-        let count = u64::try_from(present).expect("at most 9");
-        rmp::encode::write_uint(&mut out, count).expect("vec write");
-        for (id, value, _) in fields.into_iter().filter(|(_, value, _)| *value != 0) {
-            rmp::encode::write_uint(&mut out, id).expect("vec write");
-            rmp::encode::write_sint(&mut out, value).expect("vec write");
+    fn payload<'a>(&self, out: &'a mut [u8; MAX_PAYLOAD]) -> Result<&'a [u8], IntervalError> {
+        let mut count = 0;
+        let mut cursor = &mut out[1..];
+        for (id, value, _) in self.fields().into_iter().filter(|(_, value, _)| *value != 0) {
+            check_field(id, value)?;
+            rmp::encode::write_pfix(&mut cursor, id).expect("space for nine fields");
+            rmp::encode::write_sint(&mut cursor, value).expect("space for nine fields");
+            count += 1;
         }
         if self.adjust != Adjust::Excess {
-            rmp::encode::write_uint(&mut out, ADJUST).expect("vec write");
-            rmp::encode::write_sint(&mut out, self.adjust.code()).expect("vec write");
+            rmp::encode::write_pfix(&mut cursor, ADJUST).expect("space for adjust");
+            rmp::encode::write_sint(&mut cursor, self.adjust.code()).expect("space for adjust");
+            count += 1;
         }
-        out
+        let len = MAX_PAYLOAD - cursor.len();
+        out[0] = count;
+        Ok(&out[..len])
     }
 
     /// Decode an `MP_INTERVAL` payload.
-    pub(crate) fn from_payload(payload: &[u8]) -> Result<Self, IntervalError> {
-        let mut cursor = payload;
-        let count: u64 = rmp::decode::read_int(&mut cursor)
-            .map_err(|_| IntervalError("payload does not start with a field count"))?;
+    fn from_payload(payload: &[u8]) -> Result<Self, IntervalError> {
+        let (&count, mut cursor) =
+            payload.split_first().ok_or(IntervalError("missing field count"))?;
         let mut interval = Self::ZERO.with_adjust(Adjust::Excess);
+        let mut seen = 0u16;
         for _ in 0..count {
-            let id: u64 =
-                rmp::decode::read_int(&mut cursor).map_err(|_| IntervalError("bad field id"))?;
+            let (&id, rest) = cursor.split_first().ok_or(IntervalError("missing field id"))?;
+            cursor = rest;
             let value: i64 =
                 rmp::decode::read_int(&mut cursor).map_err(|_| IntervalError("bad field value"))?;
+            check_field(id, value)?;
             match id {
                 YEAR => interval.years = value,
                 MONTH => interval.months = value,
@@ -227,6 +256,10 @@ impl Interval {
                 }
                 _ => return Err(IntervalError("unknown field id")),
             }
+            if seen & (1 << id) != 0 {
+                return Err(IntervalError("duplicate field"));
+            }
+            seen |= 1 << id;
         }
         if !cursor.is_empty() {
             return Err(IntervalError("trailing bytes"));
@@ -258,10 +291,19 @@ impl Add for Interval {
 impl Sub for Interval {
     type Output = Self;
 
-    /// `self + (-rhs)`, unit-wise and saturating, so the `adjust` rule is
-    /// the same as for [`Add`].
+    /// Unit-wise saturating subtraction, with the same `adjust` rule as [`Add`].
     fn sub(self, rhs: Self) -> Self {
-        self + (-rhs)
+        Self {
+            years: self.years.saturating_sub(rhs.years),
+            months: self.months.saturating_sub(rhs.months),
+            weeks: self.weeks.saturating_sub(rhs.weeks),
+            days: self.days.saturating_sub(rhs.days),
+            hours: self.hours.saturating_sub(rhs.hours),
+            minutes: self.minutes.saturating_sub(rhs.minutes),
+            seconds: self.seconds.saturating_sub(rhs.seconds),
+            nanoseconds: self.nanoseconds.saturating_sub(rhs.nanoseconds),
+            adjust: if self.adjust == Adjust::Limit { rhs.adjust } else { self.adjust },
+        }
     }
 }
 
@@ -304,20 +346,23 @@ impl fmt::Display for Interval {
 
 impl Serialize for Interval {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        ext::serialize(INTERVAL, &(*self).to_payload(), s)
+        let mut out = [0; MAX_PAYLOAD];
+        let payload = self.payload(&mut out).map_err(serde::ser::Error::custom)?;
+        ext::serialize(INTERVAL, payload, s)
     }
 }
 
 impl<'de> Deserialize<'de> for Interval {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let payload = ext::deserialize_tagged(d, INTERVAL, "an interval")?;
-        Self::from_payload(&payload).map_err(serde::de::Error::custom)
+        ext::deserialize_tagged(d, INTERVAL, "an interval", Self::from_payload)
     }
 }
 
-impl From<Interval> for rmpv::Value {
-    fn from(value: Interval) -> Self {
-        Self::Ext(INTERVAL, value.to_payload())
+impl TryFrom<Interval> for rmpv::Value {
+    type Error = IntervalError;
+
+    fn try_from(value: Interval) -> Result<Self, IntervalError> {
+        Ok(Self::Ext(INTERVAL, value.payload(&mut [0; MAX_PAYLOAD])?.to_vec()))
     }
 }
 
@@ -332,7 +377,7 @@ impl TryFrom<&rmpv::Value> for Interval {
     }
 }
 
-/// The payload was not a valid interval.
+/// The interval cannot be encoded exactly or its payload is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntervalError(&'static str);
 
@@ -364,7 +409,7 @@ mod tests {
     #[test]
     fn zero_with_excess_is_a_bare_zero_count() {
         let nothing = Interval::ZERO.with_adjust(Adjust::Excess);
-        assert_eq!(nothing.to_payload(), [0x00]);
+        assert_eq!(rmpv::Value::try_from(nothing).unwrap(), rmpv::Value::Ext(INTERVAL, vec![0]));
         assert_eq!(Interval::from_payload(&[0x00]).unwrap(), nothing);
         assert!(nothing.is_zero());
         assert_eq!(nothing.to_string(), "0 seconds");
@@ -376,6 +421,10 @@ mod tests {
         assert_eq!(span.to_string(), "+1 hours, -30 minutes, 5 nanoseconds");
         assert_eq!((-span).minutes, 30);
         assert_eq!(Interval::days(7) - Interval::days(2), Interval::days(5));
+        assert_eq!(Interval::days(i64::MIN) - Interval::days(i64::MIN), Interval::ZERO);
+        assert_eq!(Interval::days(-1) - Interval::days(i64::MIN), Interval::days(i64::MAX));
+        assert_eq!(Interval::days(i64::MIN) - Interval::days(1), Interval::days(i64::MIN));
+        assert_eq!((span - span.with_adjust(Adjust::Snap)).adjust, Adjust::Snap);
         assert_eq!(Interval::hours(1) - Interval::minutes(30), span - Interval::nanoseconds(5));
         assert_eq!(
             (Interval::days(1).with_adjust(Adjust::Snap) + Interval::days(1)).adjust,
@@ -388,8 +437,41 @@ mod tests {
     }
 
     #[test]
+    fn checks_each_unit_against_its_server_representation() {
+        let min = i64::from(i32::MIN);
+        let max = i64::from(i32::MAX);
+        for unit in [Interval::years, Interval::months, Interval::weeks, Interval::nanoseconds] {
+            for n in [min, max] {
+                let value = rmpv::Value::try_from(unit(n)).unwrap();
+                assert_eq!(Interval::try_from(&value).unwrap(), unit(n));
+            }
+            for n in [min - 1, max + 1] {
+                assert!(rmpv::Value::try_from(unit(n)).is_err());
+                assert!(rmp_serde::to_vec(&unit(n)).is_err());
+            }
+        }
+        let exact = 1_i64 << 53;
+        for unit in [Interval::days, Interval::hours, Interval::minutes, Interval::seconds] {
+            for n in [i64::MIN, -exact, exact, exact + 2, 1 << 62] {
+                let encoded = rmp_serde::to_vec(&unit(n)).unwrap();
+                assert_eq!(rmp_serde::from_slice::<Interval>(&encoded).unwrap(), unit(n));
+            }
+            for n in [i64::MIN + 1, -exact - 1, exact + 1, i64::MAX] {
+                assert!(rmpv::Value::try_from(unit(n)).is_err());
+                assert!(rmp_serde::to_vec(&unit(n)).is_err());
+            }
+        }
+        for (id, n) in [(NANOSECOND, max + 1), (SECOND, exact + 1)] {
+            let mut bytes = vec![1, id];
+            rmp::encode::write_sint(&mut bytes, n).unwrap();
+            assert!(Interval::try_from(&rmpv::Value::Ext(INTERVAL, bytes)).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unknown_fields_and_trailing_bytes() {
         assert!(Interval::from_payload(&[0x01, 0x09, 0x01]).is_err());
+        assert!(Interval::from_payload(&[2, YEAR, 1, YEAR, 2]).is_err());
         assert!(Interval::from_payload(&[0x01, 0x08, 0x07]).is_err());
         assert!(Interval::from_payload(&[0x00, 0x00]).is_err());
         assert!(Interval::from_payload(&[]).is_err());

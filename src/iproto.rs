@@ -62,7 +62,7 @@ pub(crate) mod key {
     pub const INDEX_NAME: u8 = 0x5f;
     /// Since Tarantool 3.1: the formats of `MP_TUPLE`s in a response.
     pub const TUPLE_FORMATS: u8 = 0x60;
-    /// Since Tarantool 3.3: make a transaction synchronous.
+    /// Advertised since Tarantool 3.2: make a transaction synchronous.
     pub const IS_SYNC: u8 = 0x61;
 }
 
@@ -266,7 +266,7 @@ pub enum Iter {
     Ge,
     /// Greater than.
     Gt,
-    /// BITSET: all bits of the value are set in the key.
+    /// BITSET: every bit set in the key mask is set in the stored value.
     BitsAllSet,
     /// BITSET: at least one bit is set.
     BitsAnySet,
@@ -276,6 +276,10 @@ pub enum Iter {
     Overlaps,
     /// RTREE: nearest neighbours of the point.
     Neighbor,
+    /// Ascending from the next prefix, on servers supporting `ITER_NP`.
+    Np,
+    /// Descending from the previous prefix, on servers supporting `ITER_PP`.
+    Pp,
 }
 
 impl Iter {
@@ -293,6 +297,8 @@ impl Iter {
             Self::BitsAllNotSet => 9,
             Self::Overlaps => 10,
             Self::Neighbor => 11,
+            Self::Np => 12,
+            Self::Pp => 13,
         }
     }
 }
@@ -310,6 +316,9 @@ pub enum Isolation {
     ReadConfirmed,
     /// Let the server pick per transaction.
     BestEffort,
+    /// Read only changes confirmed across the cluster. Requires server support
+    /// for linearizable transactions and compatible synchronous spaces.
+    Linearizable,
 }
 
 impl Isolation {
@@ -319,6 +328,7 @@ impl Isolation {
             Self::ReadCommitted => 1,
             Self::ReadConfirmed => 2,
             Self::BestEffort => 3,
+            Self::Linearizable => 4,
         }
     }
 }

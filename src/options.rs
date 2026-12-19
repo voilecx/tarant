@@ -35,6 +35,8 @@ pub struct ConnectOptions {
     reconnect: Reconnect,
     tcp_nodelay: bool,
     max_packet: usize,
+    max_in_flight: usize,
+    max_queued_bytes: usize,
     keepalive: Option<Duration>,
 }
 
@@ -65,6 +67,8 @@ impl ConnectOptions {
             reconnect: Reconnect::default(),
             tcp_nodelay: true,
             max_packet: crate::codec::DEFAULT_MAX_PACKET,
+            max_in_flight: 4096,
+            max_queued_bytes: 64 * 1024 * 1024,
             keepalive: None,
         }
     }
@@ -137,6 +141,49 @@ impl ConnectOptions {
     pub const fn max_packet_size(mut self, bytes: usize) -> Self {
         self.max_packet = bytes;
         self
+    }
+
+    /// Maximum number of queued and outstanding requests. Defaults to 4096.
+    /// Callers wait for capacity within their request timeout.
+    #[must_use]
+    pub const fn max_in_flight(mut self, count: usize) -> Self {
+        self.max_in_flight = count;
+        self
+    }
+
+    /// Byte budget for encoded requests awaiting dispatch (default 64 MiB).
+    /// A single request exceeding this budget is rejected. Does not include
+    /// responses, the socket buffer, or packets still owned by waiting callers.
+    #[must_use]
+    pub const fn max_queued_bytes(mut self, bytes: usize) -> Self {
+        self.max_queued_bytes = bytes;
+        self
+    }
+
+    pub(crate) const fn limits(&self) -> (usize, usize) {
+        (self.max_in_flight, self.max_queued_bytes)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let max = tokio::sync::Semaphore::MAX_PERMITS;
+        if !(1..=max).contains(&self.max_in_flight)
+            || !(1..=max.min(u32::MAX as usize)).contains(&self.max_queued_bytes)
+        {
+            return Err(Error::InvalidInput("invalid request count or byte budget"));
+        }
+        if let Reconnect::Backoff { min, max } = self.reconnect {
+            if min.is_zero() || min > max {
+                return Err(Error::InvalidInput("backoff requires 0 < min <= max"));
+            }
+        }
+        for interval in
+            [self.keepalive, self.request_timeout, Some(self.connect_timeout)].into_iter().flatten()
+        {
+            if interval.is_zero() || std::time::Instant::now().checked_add(interval).is_none() {
+                return Err(Error::InvalidInput("timeouts must be positive and representable"));
+            }
+        }
+        Ok(())
     }
 
     /// Send a keepalive `IPROTO_PING` after `interval` without a reply, and
@@ -225,6 +272,8 @@ impl fmt::Debug for ConnectOptions {
             .field("reconnect", &self.reconnect)
             .field("tcp_nodelay", &self.tcp_nodelay)
             .field("max_packet", &self.max_packet)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("max_queued_bytes", &self.max_queued_bytes)
             .field("keepalive", &self.keepalive)
             .finish()
     }
@@ -265,6 +314,7 @@ fn percent_decode(input: &str, what: &'static str) -> Result<String> {
             b'%' => {
                 let hex = bytes
                     .get(i + 1..i + 3)
+                    .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
                     .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
                     .ok_or_else(|| Error::Url(format!("bad percent-escape in {what}")))?;
@@ -322,6 +372,25 @@ mod tests {
         assert_eq!(ConnectOptions::new("[::1]:3302").addr(), "[::1]:3302");
         assert_eq!(ConnectOptions::new("db").addr(), "db:3301");
         assert_eq!(ConnectOptions::new("db:1").addr(), "db:1");
+    }
+
+    #[test]
+    fn rejects_invalid_deadlines_limits_and_signed_escapes() {
+        let opts = ConnectOptions::new("localhost");
+        for invalid in [
+            opts.clone().keepalive(Duration::ZERO),
+            opts.clone().keepalive(Duration::MAX),
+            opts.clone().max_in_flight(0),
+            opts.clone().max_queued_bytes(0),
+            opts.clone().reconnect(Reconnect::Backoff { min: Duration::ZERO, max: Duration::ZERO }),
+            opts.reconnect(Reconnect::Backoff {
+                min: Duration::from_secs(2),
+                max: Duration::from_secs(1),
+            }),
+        ] {
+            assert!(matches!(invalid.validate(), Err(Error::InvalidInput(_))));
+        }
+        assert!(matches!(ConnectOptions::parse("tarantool://u:%+A@host"), Err(Error::Url(_))));
     }
 
     #[test]

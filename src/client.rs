@@ -4,7 +4,14 @@
 //! reach a [`Space`] (typed CRUD over one space), a [`Stream`] (an ordered,
 //! optionally transactional sequence of requests), and the bare
 //! [`call`](Client::call) / [`eval`](Client::eval) escape hatches. Cloning a
-//! `Client` shares the connection; dropping the last clone closes it.
+//! `Client` shares the connection; it closes when the last handle is dropped.
+
+mod arrow;
+mod schema;
+mod stream;
+
+pub(crate) use schema::KeyCache;
+pub use stream::{Stream, StreamSpace};
 
 use std::sync::Arc;
 
@@ -12,7 +19,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::codec::{Request, to_msgpack_array};
+use crate::codec::{Request, Response, to_msgpack_array};
 use crate::connection::{Handle, Negotiated, PushStream};
 use crate::error::{Error, Result};
 use crate::iproto::{Feature, Isolation, Iter, ext, key, request};
@@ -53,8 +60,7 @@ impl Client {
 
     /// Connect with explicit [`ConnectOptions`].
     pub async fn with_options(options: ConnectOptions) -> Result<Self> {
-        let request_timeout = options.request_timeout_value();
-        let handle = Handle::connect(options).await?.with_request_timeout(request_timeout);
+        let handle = Handle::connect(options).await?;
         Ok(Self { handle })
     }
 
@@ -62,12 +68,12 @@ impl Client {
     ///
     /// `T` is the tuple type: what [`insert`](Space::insert) takes and what
     /// [`select`](Space::select) returns. Nothing is sent here — the space is
-    /// addressed by name on each request (Tarantool 3.0+), so there is no
-    /// schema round-trip and no state to go stale.
-    pub fn space<T>(&self, name: impl Into<String>) -> Space<T> {
+    /// addressed by name on each request (Tarantool 3.0+). Only exact
+    /// [`get`](Space::get) lookups need primary-key metadata.
+    pub fn space<T>(&self, name: impl AsRef<str>) -> Space<T> {
         Space {
             handle: self.handle.clone(),
-            name: Arc::new(name.into()),
+            name: Arc::from(name.as_ref()),
             _tuple: std::marker::PhantomData,
         }
     }
@@ -75,8 +81,9 @@ impl Client {
     /// Call the stored function `name` with `args`, decoding its return as `R`.
     ///
     /// Arguments follow the [`Args`] rules: `()` for none, a tuple for
-    /// several, a scalar for one. A Lua function returning multiple values
-    /// yields a tuple `R`; one returning a single value yields it directly.
+    /// several, a scalar for one. `R` decodes the entire return list:
+    /// `(T,)` for one value, `(T, U)` for two, `[tarant::Value; 0]` for none.
+    /// Use `serde::de::IgnoredAny` to discard the list.
     ///
     /// ```no_run
     /// # use tarant::Client;
@@ -94,7 +101,7 @@ impl Client {
         self.handle.request(sync, packet).await?.data()
     }
 
-    /// Evaluate the Lua expression `expr` with `args`, decoding the result as `R`.
+    /// Evaluate Lua with `args`, decoding the return list as for [`call`](Self::call).
     ///
     /// Requires the `guest` user to have `execute` on `universe`, or an
     /// authenticated user with the same. Prefer [`call`](Self::call) for
@@ -154,8 +161,8 @@ impl Client {
 
     /// Run an SQL statement that returns rows, decoding each as `T`.
     ///
-    /// `params` fill the statement's placeholders: a plain value takes the
-    /// next `?`, a [`Named`](sql::Named) takes its `:name`. Use
+    /// Plain parameters bind by their absolute one-based list position;
+    /// [`Named`](sql::Named) parameters bind by name. Use
     /// [`execute`](Self::execute) for statements that change data.
     ///
     /// ```no_run
@@ -167,7 +174,7 @@ impl Client {
     /// for (id, name) in &adults.rows {
     ///     println!("{id}: {name}");
     /// }
-    /// assert_eq!(adults.columns[1].name, "NAME");
+    /// assert!(adults.columns[1].name.eq_ignore_ascii_case("name"));
     /// # Ok(()) }
     /// ```
     pub async fn query<T: DeserializeOwned>(
@@ -220,12 +227,7 @@ impl Client {
     /// finishes one request before starting the next, which plain pipelining
     /// does not.
     pub fn stream(&self) -> Stream {
-        Stream {
-            handle: self.handle.clone(),
-            id: self.handle.next_stream_id(),
-            in_transaction: false,
-            tx_generation: 0,
-        }
+        Stream::new(self.handle.clone())
     }
 
     /// Subscribe to a broadcast key set with `box.broadcast()`.
@@ -241,14 +243,17 @@ impl Client {
     }
 
     /// Read a broadcast key once, without subscribing (Tarantool 3.0+).
-    pub async fn watch_once<R: DeserializeOwned>(&self, key: &str) -> Result<R> {
+    ///
+    /// `None` means the key is absent. `R` decodes the value itself, not
+    /// its surrounding protocol array. Use `Option<T>` for a nullable value.
+    pub async fn watch_once<R: DeserializeOwned>(&self, key: &str) -> Result<Option<R>> {
         if !self.handle.supports(Feature::WatchOnce) {
             return Err(Error::Unsupported("watch_once (server is older than 3.0)"));
         }
         let sync = self.handle.next_sync();
         let packet =
             Request::new(request::WATCH_ONCE, sync, None).str(key::EVENT_KEY, key).finish()?;
-        self.handle.request(sync, packet).await?.data()
+        one(self.handle.request(sync, packet).await?.data_bytes())
     }
 
     /// What the handshake negotiated: server version, protocol version, features.
@@ -260,18 +265,22 @@ impl Client {
         ServerInfo { negotiated: self.handle.negotiated() }
     }
 
-    /// The highest schema version seen on this connection so far.
-    ///
-    /// Bumps whenever the server changes its schema. Compare across calls to
-    /// know when a cached space or index layout may be stale.
+    /// Highest schema version observed on the current link, zero until known.
+    /// Versions can repeat after reconnect. Use [`schema_token`](Self::schema_token)
+    /// for cache invalidation.
     pub fn schema_version(&self) -> u64 {
-        self.handle.schema_version()
+        self.schema_token().version
+    }
+
+    /// The current connection generation and its observed schema version.
+    pub fn schema_token(&self) -> crate::SchemaToken {
+        self.handle.schema_token()
     }
 
     /// Close the connection, letting in-flight requests finish first.
     ///
-    /// Idempotent, and not required — dropping the last [`Client`] closes the
-    /// connection too. Call it when you want to await a clean shutdown.
+    /// Idempotent, and not required — dropping the last handle also closes
+    /// the connection. Call it when you want to await a clean shutdown.
     pub async fn close(&self) {
         self.handle.close().await;
     }
@@ -317,7 +326,7 @@ impl ServerInfo<'_> {
 ///
 /// Pushes buffer up to 1024 unread chunks; a consumer slower than that
 /// fails the request rather than growing memory without bound.
-#[must_use = "a PushCall does nothing until its pushes are read or it is finished"]
+#[must_use = "the call has started; read pushes and finish to observe the result"]
 pub struct PushCall<R> {
     stream: PushStream,
     _return: std::marker::PhantomData<fn() -> R>,
@@ -331,13 +340,11 @@ impl<R: DeserializeOwned> PushCall<R> {
 
     /// The next pushed value decoded as `P`, or `None` once the function has returned.
     pub async fn next_push<P: DeserializeOwned>(&mut self) -> Result<Option<P>> {
-        match self.stream.pushes.recv().await {
-            Some(bytes) => {
-                let (value,): (P,) = rmp_serde::from_slice(&bytes).map_err(Error::decode)?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+        let Some(bytes) = self.stream.next().await? else {
+            return Ok(None);
+        };
+        let value = one(&bytes)?.ok_or_else(|| Error::protocol("missing pushed value"))?;
+        Ok(Some(value))
     }
 
     /// Wait for the function to return, decoding its result as `R`.
@@ -352,38 +359,157 @@ impl<R> std::fmt::Debug for PushCall<R> {
     }
 }
 
+/// Unwrap the zero-or-one-element DATA envelope, preserving a nested nil or array.
+fn one<T: DeserializeOwned>(mut data: &[u8]) -> Result<Option<T>> {
+    match rmp::decode::read_array_len(&mut data) {
+        Ok(0) if data.is_empty() => Ok(None),
+        Ok(1) => {
+            let mut decoder = rmp_serde::Deserializer::new(data);
+            let value = T::deserialize(&mut decoder).map_err(Error::decode)?;
+            if !decoder.get_ref().is_empty() {
+                return Err(Error::protocol("trailing bytes after DATA"));
+            }
+            Ok(Some(value))
+        }
+        _ => Err(Error::protocol("expected zero or one element in DATA")),
+    }
+}
+
+/// A tuple in its original `MessagePack` encoding, including the array header.
+///
+/// [`Select::raw`] and [`Space::get_raw`] preserve even non-UTF-8 strings,
+/// which can become binary fields when round-tripped through [`crate::Value`].
+/// A returned tuple shares the response buffer with the other rows. A raw
+/// array can also serve as a complete [`Key`] or [`Args`] list.
+///
+/// ```no_run
+/// # use tarant::{Client, RawTuple};
+/// # async fn copy(client: Client) -> tarant::Result<()> {
+/// let source = client.space::<RawTuple>("source");
+/// let target = client.space::<RawTuple>("target");
+/// for row in source.select(()).limit(100).raw().await? {
+///     target.replace_raw(&row).await?;
+/// }
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RawTuple(Bytes);
+
+impl RawTuple {
+    /// Accept exactly one complete `MessagePack` array, without decoding fields.
+    pub fn from_bytes(bytes: impl Into<Bytes>) -> Result<Self> {
+        let bytes = bytes.into();
+        if !matches!(bytes.first(), Some(0x90..=0x9f | 0xdc | 0xdd))
+            || crate::msgpack::value_len(&bytes).ok() != Some(bytes.len())
+        {
+            return Err(Error::InvalidInput("expected a single MessagePack tuple"));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The complete encoded tuple, ready for [`Space::insert_raw`] or [`Space::replace_raw`].
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl crate::tuple::ArrayLike for RawTuple {
+    fn encode(&self, buf: &mut Vec<u8>) -> Result<()> {
+        buf.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+}
+
+/// The same wire operations serve standalone and stream-bound space handles.
+#[derive(Clone, Copy)]
+struct Dml<'a> {
+    handle: &'a Handle,
+    name: &'a str,
+    scope: Option<sql::StreamScope>,
+}
+
+fn check_names(handle: &Handle) -> Result<()> {
+    if handle.supports(Feature::SpaceAndIndexNames) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported("spaces addressed by name (server is older than 3.0)"))
+    }
+}
+
+impl Dml<'_> {
+    fn request(self, ty: u64) -> Result<(u64, Request)> {
+        check_names(self.handle)?;
+        let sync = self.handle.next_sync();
+        let req = Request::new(ty, sync, self.scope.map(|s| s.id)).str(key::SPACE_NAME, self.name);
+        Ok((sync, req))
+    }
+
+    async fn send(self, sync: u64, req: Request) -> Result<Response> {
+        self.handle.request_in(sync, req.finish()?, self.scope.and_then(|s| s.generation)).await
+    }
+
+    fn write<T: Serialize>(self, ty: u64, tuple: &T) -> Result<(u64, Request)> {
+        let (sync, req) = self.request(ty)?;
+        Ok((sync, req.serialized(key::TUPLE, tuple, true)?))
+    }
+
+    fn upsert<T: Serialize>(self, tuple: &T, ops: Update) -> Result<(u64, Request)> {
+        let (sync, req) = self.write(request::UPSERT, tuple)?;
+        Ok((sync, req.uint(key::INDEX_BASE, 1).raw_array(key::OPS, ops.into_ops()?)))
+    }
+
+    fn delete(self, key: impl Key) -> Result<(u64, Request)> {
+        let (sync, req) = self.request(request::DELETE)?;
+        Ok((sync, req.uint(key::INDEX_ID, 0).array(key::KEY, &key)?))
+    }
+
+    fn update(self, key: impl Key, ops: Update) -> Result<(u64, Request)> {
+        let (sync, req) = self.request(request::UPDATE)?;
+        let req = req
+            .uint(key::INDEX_ID, 0)
+            .uint(key::INDEX_BASE, 1)
+            .array(key::KEY, &key)?
+            .raw_array(key::TUPLE, ops.into_ops()?);
+        Ok((sync, req))
+    }
+}
+
 /// Typed CRUD over one space, addressed by name.
 ///
 /// `T` is the tuple type. It is used as the argument to writes and the
 /// element type of reads, through `serde` — a struct with named fields, a
 /// plain tuple, or [`Value`](crate::Value) when the shape is dynamic.
-#[derive(Clone)]
+/// See [`RawTuple`] for byte-preserving reads and writes.
 pub struct Space<T> {
     handle: Handle,
-    name: Arc<String>,
+    name: Arc<str>,
     _tuple: std::marker::PhantomData<fn() -> T>,
 }
 
+impl<T> Clone for Space<T> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            name: Arc::clone(&self.name),
+            _tuple: std::marker::PhantomData,
+        }
+    }
+}
+
 impl<T> Space<T> {
+    fn dml(&self) -> Dml<'_> {
+        Dml { handle: &self.handle, name: &self.name, scope: None }
+    }
     /// Address a secondary index of this space by name for a [`select`](Index::select).
     ///
     /// The primary index is reached through the `Space` methods directly;
     /// this is for the others.
-    pub fn index(&self, name: impl Into<String>) -> Index<T> {
+    pub fn index(&self, name: impl AsRef<str>) -> Index<T> {
         Index {
             handle: self.handle.clone(),
             space: Arc::clone(&self.name),
-            reference: IndexRef::Name(name.into()),
+            reference: IndexRef::Name(Arc::from(name.as_ref())),
             _tuple: std::marker::PhantomData,
-        }
-    }
-
-    /// `Error::Unsupported` when the server predates addressing by name.
-    fn check_names(&self) -> Result<()> {
-        if self.handle.supports(Feature::SpaceAndIndexNames) {
-            Ok(())
-        } else {
-            Err(Error::Unsupported("spaces addressed by name (server is older than 3.0)"))
         }
     }
 
@@ -401,84 +527,83 @@ impl<T> Space<T> {
         Select::new(self.handle.clone(), Arc::clone(&self.name), IndexRef::Id(0), key)
     }
 
-    /// Insert every row of an Arrow IPC stream in one request (Tarantool 3.3+).
+    /// Insert one Arrow record batch in an IPC stream, in a single request.
     ///
-    /// `ipc` is the stream as the `arrow` crate's IPC writer produces it: a
-    /// schema followed by record batches whose columns match the space
-    /// format by name. Rows are inserted as one batch; a duplicate key
-    /// rejects the whole request.
+    /// Use an Arrow-enabled server and an engine supporting Arrow inserts;
+    /// negotiating [`Feature::InsertArrow`] alone is not sufficient (ordinary
+    /// memtx and vinyl spaces do not support them). The IPC schema must match
+    /// the space. Multiple batches are rejected rather than silently losing
+    /// rows on servers which read only the first batch.
     pub async fn insert_arrow(&self, ipc: &[u8]) -> Result<()> {
-        self.check_names()?;
+        let dml = self.dml();
+        let (sync, req) = dml.request(request::INSERT_ARROW)?;
         if !self.handle.supports(Feature::InsertArrow) {
-            return Err(Error::Unsupported("Arrow insert (server is older than 3.3)"));
+            return Err(Error::Unsupported("Arrow insert"));
         }
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::INSERT_ARROW, sync, None)
-            .str(key::SPACE_NAME, &self.name)
-            .ext(key::ARROW, ext::ARROW, ipc)?
-            .finish()?;
-        self.handle.request(sync, packet).await.map(drop)
+        arrow::check_batch(ipc)?;
+        dml.send(sync, req.ext(key::ARROW, ext::ARROW, ipc)?).await.map(drop)
+    }
+
+    /// Fetch the exact primary key without re-encoding the returned tuple.
+    pub async fn get_raw(&self, key: impl Key) -> Result<Option<RawTuple>> {
+        let mut rows = self.dml().get(key).await?.into_raw_rows()?;
+        if rows.len() > 1 {
+            return Err(Error::protocol("multiple tuples returned by get"));
+        }
+        Ok(rows.pop().map(RawTuple))
+    }
+
+    /// Insert a tuple with its original field encodings.
+    pub async fn insert_raw(&self, tuple: &RawTuple) -> Result<()> {
+        self.write_raw(request::INSERT, tuple).await
+    }
+
+    /// Replace a tuple with its original field encodings.
+    pub async fn replace_raw(&self, tuple: &RawTuple) -> Result<()> {
+        self.write_raw(request::REPLACE, tuple).await
+    }
+
+    async fn write_raw(&self, ty: u64, tuple: &RawTuple) -> Result<()> {
+        let dml = self.dml();
+        let (sync, req) = dml.request(ty)?;
+        dml.send(sync, req.raw(key::TUPLE, tuple.as_bytes())).await.map(drop)
     }
 }
 
 impl<T: Serialize> Space<T> {
-    /// Insert `tuple`. Fails with [`ErrorCode::TUPLE_FOUND`] if the primary key exists.
-    ///
-    /// [`ErrorCode::TUPLE_FOUND`]: crate::ErrorCode::TUPLE_FOUND
-    // `&T` is captured by the future, so `T: !Sync` yields a non-`Send`
-    // future — inherent to a by-reference argument.
+    /// Insert `tuple`. Fails with [`crate::ErrorCode::TUPLE_FOUND`] for a duplicate key.
     #[allow(clippy::future_not_send)]
     pub async fn insert(&self, tuple: &T) -> Result<()> {
-        let (sync, packet) = self.write(request::INSERT, tuple)?;
-        self.handle.request(sync, packet).await.map(drop)
+        let dml = self.dml();
+        let (sync, req) = dml.write(request::INSERT, tuple)?;
+        dml.send(sync, req).await.map(drop)
     }
 
     /// Insert `tuple`, or overwrite the one with the same primary key.
     #[allow(clippy::future_not_send)]
     pub async fn replace(&self, tuple: &T) -> Result<()> {
-        let (sync, packet) = self.write(request::REPLACE, tuple)?;
-        self.handle.request(sync, packet).await.map(drop)
+        let dml = self.dml();
+        let (sync, req) = dml.write(request::REPLACE, tuple)?;
+        dml.send(sync, req).await.map(drop)
     }
 
-    /// The tuple is serialised before the await, so `T` need not be `Sync`.
-    fn write(&self, ty: u64, tuple: &T) -> Result<(u64, Bytes)> {
-        self.check_names()?;
-        let sync = self.handle.next_sync();
-        let packet = Request::new(ty, sync, None)
-            .str(key::SPACE_NAME, &self.name)
-            .serialized(key::TUPLE, tuple, true)?
-            .finish()?;
-        Ok((sync, packet))
-    }
-
-    /// Insert `tuple`, or apply `ops` to it if its primary key already exists.
-    ///
-    /// Upsert never returns the tuple and never reports a "not found": it is
-    /// a blind write, exactly as Tarantool defines it.
+    /// Insert `tuple`, or apply `ops` if its primary key already exists.
+    /// Upsert never returns the tuple and never reports a missing row.
     #[allow(clippy::future_not_send)]
     pub async fn upsert(&self, tuple: &T, ops: Update) -> Result<()> {
-        let (sync, packet) = self.upsert_packet(tuple, ops)?;
-        self.handle.request(sync, packet).await.map(drop)
-    }
-
-    fn upsert_packet(&self, tuple: &T, ops: Update) -> Result<(u64, Bytes)> {
-        self.check_names()?;
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::UPSERT, sync, None)
-            .str(key::SPACE_NAME, &self.name)
-            .uint(key::INDEX_BASE, 1)
-            .serialized(key::TUPLE, tuple, true)?
-            .raw_array(key::OPS, &ops.into_ops()?)
-            .finish()?;
-        Ok((sync, packet))
+        let dml = self.dml();
+        let (sync, req) = dml.upsert(tuple, ops)?;
+        dml.send(sync, req).await.map(drop)
     }
 }
 
-impl<T: DeserializeOwned + Send + 'static> Space<T> {
+impl<T: DeserializeOwned> Space<T> {
     /// Fetch the tuple whose primary key equals `key`, if any.
     ///
-    /// `key` follows the [`Key`] rules: a scalar for a one-field primary key,
-    /// a tuple for a composite one. Reads need only `Deserialize` on `T` —
+    /// `key` must include every primary-key part. For prefix lookups use
+    /// [`select`](Self::select). Key arity is cached per connection and
+    /// schema version using the public `_vspace` and `_vindex` views.
+    /// Reads need only `Deserialize` on `T` —
     /// a type that cannot serialise can still be fetched:
     ///
     /// ```no_run
@@ -494,38 +619,23 @@ impl<T: DeserializeOwned + Send + 'static> Space<T> {
     /// # Ok(()) }
     /// ```
     pub async fn get(&self, key: impl Key) -> Result<Option<T>> {
-        let rows: Vec<T> = self.select(key).iterator(Iter::Eq).limit(1).await?;
-        Ok(rows.into_iter().next())
+        one(self.dml().get(key).await?.data_bytes())
     }
 
     /// Delete the tuple with primary key `key`, returning it if it existed.
     pub async fn delete(&self, key: impl Key) -> Result<Option<T>> {
-        self.check_names()?;
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::DELETE, sync, None)
-            .str(key::SPACE_NAME, &self.name)
-            .uint(key::INDEX_ID, 0)
-            .array(key::KEY, &key)?
-            .finish()?;
-        let rows: Vec<T> = self.handle.request(sync, packet).await?.data()?;
-        Ok(rows.into_iter().next())
+        let dml = self.dml();
+        let (sync, req) = dml.delete(key)?;
+        one(dml.send(sync, req).await?.data_bytes())
     }
 
     /// Apply `ops` to the tuple with primary key `key`, returning the result.
     ///
     /// Returns `Ok(None)` if no tuple matched. See [`Update`] for the operations.
     pub async fn update(&self, key: impl Key, ops: Update) -> Result<Option<T>> {
-        self.check_names()?;
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::UPDATE, sync, None)
-            .str(key::SPACE_NAME, &self.name)
-            .uint(key::INDEX_ID, 0)
-            .uint(key::INDEX_BASE, 1)
-            .array(key::KEY, &key)?
-            .raw_array(key::TUPLE, &ops.into_ops()?)
-            .finish()?;
-        let rows: Vec<T> = self.handle.request(sync, packet).await?.data()?;
-        Ok(rows.into_iter().next())
+        let dml = self.dml();
+        let (sync, req) = dml.update(key, ops)?;
+        one(dml.send(sync, req).await?.data_bytes())
     }
 }
 
@@ -536,15 +646,25 @@ impl<T> std::fmt::Debug for Space<T> {
 }
 
 /// A secondary index, reached with [`Space::index`].
-#[derive(Clone)]
 pub struct Index<T> {
     handle: Handle,
-    space: Arc<String>,
+    space: Arc<str>,
     reference: IndexRef,
     _tuple: std::marker::PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned + Send + 'static> Index<T> {
+impl<T> Clone for Index<T> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            space: Arc::clone(&self.space),
+            reference: self.reference.clone(),
+            _tuple: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> Index<T> {
     /// Start a select over this index. See [`Select`].
     pub fn select(&self, key: impl Key) -> Select<T> {
         Select::new(self.handle.clone(), Arc::clone(&self.space), self.reference.clone(), key)
@@ -563,7 +683,7 @@ impl<T> std::fmt::Debug for Index<T> {
 #[derive(Clone, Debug)]
 enum IndexRef {
     Id(u64),
-    Name(String),
+    Name(Arc<str>),
 }
 
 /// A select in the making.
@@ -588,7 +708,7 @@ enum IndexRef {
 #[must_use = "a Select does nothing until awaited"]
 pub struct Select<T> {
     handle: Handle,
-    space: Arc<String>,
+    space: Arc<str>,
     index: IndexRef,
     key: Result<Vec<u8>>,
     iter: Iter,
@@ -600,7 +720,7 @@ pub struct Select<T> {
 }
 
 impl<T> Select<T> {
-    fn new(handle: Handle, space: Arc<String>, index: IndexRef, key: impl Key) -> Self {
+    fn new(handle: Handle, space: Arc<str>, index: IndexRef, key: impl Key) -> Self {
         Self {
             handle,
             space,
@@ -621,13 +741,13 @@ impl<T> Select<T> {
         self
     }
 
-    /// Return at most `limit` tuples. Default: no limit.
+    /// Return at most `limit` tuples. Default: no limit. Must fit in `u32`.
     pub const fn limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
         self
     }
 
-    /// Skip the first `offset` matches. Default 0.
+    /// Skip the first `offset` matches. Default 0. Must fit in `u32`.
     pub const fn offset(mut self, offset: u64) -> Self {
         self.offset = offset;
         self
@@ -635,11 +755,9 @@ impl<T> Select<T> {
 
     /// Resume after the position returned by a previous [`page`](Self::page).
     ///
-    /// Cursor pagination, and the only kind that is correct under concurrent
-    /// writes: the server resumes from the tuple the token names, so inserts
-    /// and deletes elsewhere in the index cannot make a row appear twice or
-    /// go missing. Prefer it over [`offset`](Self::offset) for anything that
-    /// walks a whole space.
+    /// Unlike an offset, the cursor names a position in index order. Reuse
+    /// it with the same space, index, iterator and key. It is not a snapshot:
+    /// concurrent changes to sort keys can repeat or skip rows.
     pub fn after(mut self, position: impl Into<String>) -> Self {
         self.after = Some(After::Position(position.into()));
         self
@@ -647,8 +765,8 @@ impl<T> Select<T> {
 
     /// Resume after `tuple`, a whole tuple of the space rather than a cursor.
     ///
-    /// The same guarantee as [`after`](Self::after), for the case where the
-    /// caller kept the last row rather than the position token. The two are
+    /// The same caveats as [`after`](Self::after) apply when the caller
+    /// keeps the last row rather than the position token. The two are
     /// exclusive; the last one set wins.
     pub fn after_tuple<U: Serialize + ?Sized>(mut self, tuple: &U) -> Self {
         self.after = Some(After::Tuple(to_msgpack_array(tuple)));
@@ -665,7 +783,7 @@ impl<T> Select<T> {
     /// let mut cursor: Option<String> = None;
     /// loop {
     ///     let mut select = events.select(()).iterator(Iter::All).limit(500);
-    ///     if let Some(position) = &cursor {
+    ///     if let Some(position) = cursor {
     ///         select = select.after(position);
     ///     }
     ///     let page = select.page().await?;
@@ -674,6 +792,9 @@ impl<T> Select<T> {
     ///     }
     ///     // ... process page.rows ...
     ///     cursor = page.position;
+    ///     if cursor.is_none() {
+    ///         break;
+    ///     }
     /// }
     /// # Ok(()) }
     /// ```
@@ -682,16 +803,24 @@ impl<T> Select<T> {
         Paged(self)
     }
 
+    /// Execute the select without decoding or re-encoding the tuples.
+    pub async fn raw(self) -> Result<Vec<RawTuple>> {
+        let (handle, sync, packet) = self.build()?;
+        let rows = handle.request(sync, packet).await?.into_raw_rows()?;
+        Ok(rows.into_iter().map(RawTuple).collect())
+    }
+
     fn build(self) -> Result<(Handle, u64, Bytes)> {
-        if !self.handle.supports(Feature::SpaceAndIndexNames) {
-            return Err(Error::Unsupported("spaces addressed by name (server is older than 3.0)"));
-        }
+        check_names(&self.handle)?;
         if (self.after.is_some() || self.fetch_position)
             && !self.handle.supports(Feature::Pagination)
         {
             return Err(Error::Unsupported("cursor pagination (server is older than 2.11)"));
         }
-        let key = self.key?;
+        let limit = self.limit.unwrap_or_else(|| u64::from(u32::MAX));
+        if u32::try_from(limit).is_err() || u32::try_from(self.offset).is_err() {
+            return Err(Error::InvalidInput("select limit and offset must fit in u32"));
+        }
         let sync = self.handle.next_sync();
         let mut req = Request::new(request::SELECT, sync, None);
         req = match &self.index {
@@ -704,8 +833,7 @@ impl<T> Select<T> {
         if self.offset > 0 {
             req = req.uint(key::OFFSET, self.offset);
         }
-        req = req.uint(key::LIMIT, self.limit.unwrap_or_else(|| u64::from(u32::MAX)));
-        req = req.raw(key::KEY, &key);
+        req = req.uint(key::LIMIT, limit);
         match self.after {
             Some(After::Position(position)) => req = req.str(key::AFTER_POSITION, &position),
             Some(After::Tuple(tuple)) => req = req.raw(key::AFTER_TUPLE, &tuple?),
@@ -714,6 +842,11 @@ impl<T> Select<T> {
         if self.fetch_position {
             req = req.bool(key::FETCH_POSITION, true);
         }
+        req = if self.iter == Iter::All {
+            req.array(key::KEY, &())?
+        } else {
+            req.raw(key::KEY, &self.key?)
+        };
         Ok((self.handle, sync, req.finish()?))
     }
 }
@@ -733,36 +866,44 @@ pub struct Page<T> {
     pub rows: Vec<T>,
     /// Cursor to hand to [`Select::after`] for the next page.
     ///
-    /// `None` when the index has no more tuples after this page.
+    /// A token marks the last returned position, not a promise that more
+    /// rows exist. Stop on an absent token or an empty page.
     pub position: Option<String>,
 }
 
 /// A [`Select`] that will return a [`Page`]. Await it.
 #[must_use = "a Paged select does nothing until awaited"]
-#[derive(Debug)]
 pub struct Paged<T>(Select<T>);
 
-impl<T: DeserializeOwned + Send + 'static> std::future::IntoFuture for Paged<T> {
+impl<T> std::fmt::Debug for Paged<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Paged").field(&self.0).finish()
+    }
+}
+
+impl<T: DeserializeOwned> std::future::IntoFuture for Paged<T> {
     type Output = Result<Page<T>>;
     type IntoFuture = std::pin::Pin<Box<dyn Future<Output = Self::Output> + Send>>;
 
     fn into_future(self) -> Self::IntoFuture {
+        let request = self.0.build();
         Box::pin(async move {
-            let (handle, sync, packet) = self.0.build()?;
-            let response = handle.request(sync, packet).await?;
-            let position = response.position().map(str::to_owned);
+            let (handle, sync, packet) = request?;
+            let mut response = handle.request(sync, packet).await?;
+            let position = response.take_position();
             Ok(Page { rows: response.data()?, position })
         })
     }
 }
 
-impl<T: DeserializeOwned + Send + 'static> std::future::IntoFuture for Select<T> {
+impl<T: DeserializeOwned> std::future::IntoFuture for Select<T> {
     type Output = Result<Vec<T>>;
     type IntoFuture = std::pin::Pin<Box<dyn Future<Output = Self::Output> + Send>>;
 
     fn into_future(self) -> Self::IntoFuture {
+        let request = self.build();
         Box::pin(async move {
-            let (handle, sync, packet) = self.build()?;
+            let (handle, sync, packet) = request?;
             handle.request(sync, packet).await?.data()
         })
     }
@@ -804,20 +945,18 @@ impl TxOptions {
         self
     }
 
-    /// Roll the transaction back automatically after `timeout`.
-    ///
-    /// The server enforces this, so an abandoned transaction cannot hold
-    /// locks forever even if the client disappears.
+    /// Ask the server to abort the transaction after `timeout`.
+    /// [`Stream::begin`] rejects zero, which would otherwise mean no override.
     pub const fn timeout(mut self, timeout: std::time::Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
 
     /// Commit only once a quorum of replicas has confirmed the transaction
-    /// (Tarantool 3.3+), whether or not the spaces it touches are synchronous.
+    /// (Tarantool 3.2+), whether or not the spaces it touches are synchronous.
     ///
-    /// With no synchronous replication configured the quorum is the instance
-    /// itself, so this is safe to set unconditionally.
+    /// The instance must own the synchronous replication queue, even on a
+    /// standalone server. Fully local writes cannot be made synchronous.
     pub const fn synchronous(mut self) -> Self {
         self.synchronous = true;
         self
@@ -830,197 +969,26 @@ impl From<Isolation> for TxOptions {
     }
 }
 
-/// An ordered request sequence, and the scope of an interactive transaction.
-///
-/// A bare stream guarantees sequential execution. Wrap requests in
-/// [`begin`](Self::begin) … [`commit`](Self::commit) to make them atomic; if
-/// the [`Stream`] is dropped mid-transaction, a rollback is sent for you.
-///
-/// A transaction lives and dies with its connection: if the link is lost
-/// and re-established, the server has already rolled the transaction back,
-/// and every further request on it — including `commit` — fails with
-/// [`Error::Closed`] rather than running outside the transaction.
-///
-/// A stream carries no spaces of its own yet; issue DML through
-/// [`call`](Self::call) or the low-level requests on the parent client while
-/// the transaction is open. (Typed DML on a stream is a planned addition.)
-pub struct Stream {
-    handle: Handle,
-    id: u64,
-    in_transaction: bool,
-    /// The connection generation [`begin`](Self::begin) ran on. Requests of
-    /// an open transaction are pinned to it: a transaction dies with its
-    /// connection, and a request must never land on a different link.
-    tx_generation: u64,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Stream {
-    /// Begin a transaction on this stream.
-    ///
-    /// Takes anything that becomes [`TxOptions`]: an [`Isolation`] on its own,
-    /// or the builder when a timeout is wanted too.
-    ///
-    /// ```no_run
-    /// # use std::time::Duration;
-    /// # use tarant::{Client, Isolation, TxOptions};
-    /// # async fn demo(client: Client) -> tarant::Result<()> {
-    /// let mut tx = client.stream();
-    /// tx.begin(Isolation::ReadConfirmed).await?;
-    /// // ... requests on `tx` ...
-    /// tx.commit().await?;
-    ///
-    /// let mut bounded = client.stream();
-    /// bounded.begin(TxOptions::new().timeout(Duration::from_secs(3))).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// Requires the server to support transactions (Tarantool 2.10+).
-    pub async fn begin(&mut self, options: impl Into<TxOptions>) -> Result<()> {
-        if !self.handle.supports(Feature::Transactions) {
-            return Err(Error::Unsupported("transactions (server is older than 2.10)"));
-        }
-        let options = options.into();
-        if options.synchronous && !self.handle.supports(Feature::IsSync) {
-            return Err(Error::Unsupported("synchronous transactions (server is older than 3.3)"));
-        }
-        let sync = self.handle.next_sync();
-        let mut req = Request::new(request::BEGIN, sync, Some(self.id));
-        if !matches!(options.isolation, Isolation::Default) {
-            req = req.uint(key::TXN_ISOLATION, options.isolation.code());
-        }
-        if let Some(timeout) = options.timeout {
-            req = req.f64(key::TIMEOUT, timeout.as_secs_f64());
-        }
-        if options.synchronous {
-            req = req.bool(key::IS_SYNC, true);
-        }
-        let packet = req.finish()?;
-        // Mark the transaction open before sending: a timed-out or
-        // cancelled `begin` still rolls back on drop. A server-side
-        // rejection means no transaction exists, so restore the flag.
-        let was_in_transaction = self.in_transaction;
-        self.tx_generation = self.handle.generation();
-        self.in_transaction = true;
-        match self.handle.request(sync, packet).await {
-            Ok(_) => Ok(()),
-            Err(err @ Error::Server(_)) => {
-                self.in_transaction = was_in_transaction;
-                Err(err)
-            }
-            Err(err) => Err(err),
-        }
+    #[test]
+    fn one_distinguishes_absence_nil_and_array_values() {
+        assert_eq!(one::<u64>(&[0x90]).unwrap(), None);
+        assert_eq!(one::<Option<u64>>(&[0x91, 0xc0]).unwrap(), Some(None));
+        assert_eq!(one::<(u8,)>(&[0xdd, 0, 0, 0, 1, 0x91, 3]).unwrap(), Some((3,)));
+        assert!(one::<u64>(&[0x92, 1, 2]).is_err());
+        assert!(one::<u64>(&[0x91, 1, 2]).is_err());
     }
 
-    /// Commit the transaction on this stream.
-    ///
-    /// A failed commit aborts the transaction server-side, so the stream
-    /// leaves the transaction on `Ok` and on a server error alike; only a
-    /// transport failure leaves it open.
-    pub async fn commit(&mut self) -> Result<()> {
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::COMMIT, sync, Some(self.id)).finish()?;
-        let result = self.handle.request_in(sync, packet, self.tx_generation()).await.map(drop);
-        if result.is_ok() || matches!(result, Err(Error::Server(_))) {
-            self.in_transaction = false;
-        }
-        result
-    }
-
-    /// Roll the transaction on this stream back.
-    pub async fn rollback(&mut self) -> Result<()> {
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::ROLLBACK, sync, Some(self.id)).finish()?;
-        let result = self.handle.request_in(sync, packet, self.tx_generation()).await.map(drop);
-        if result.is_ok() {
-            self.in_transaction = false;
-        }
-        result
-    }
-
-    /// The generation transaction requests are pinned to, if one is open.
-    fn tx_generation(&self) -> Option<u64> {
-        self.in_transaction.then_some(self.tx_generation)
-    }
-
-    /// The stream's scope for SQL plumbing: its id, and the generation of
-    /// the open transaction, if any.
-    fn scope(&self) -> sql::StreamScope {
-        sql::StreamScope { id: self.id, generation: self.tx_generation() }
-    }
-
-    /// Call a stored function within this stream's ordering (and transaction, if open).
-    pub async fn call<R: DeserializeOwned>(&self, name: &str, args: impl Args) -> Result<R> {
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::CALL, sync, Some(self.id))
-            .str(key::FUNCTION_NAME, name)
-            .array(key::TUPLE, &args)?
-            .finish()?;
-        self.handle.request_in(sync, packet, self.tx_generation()).await?.data()
-    }
-
-    /// Evaluate Lua within this stream's ordering (and transaction, if open).
-    ///
-    /// The stream's guarantee is what makes this useful in a transaction: the
-    /// server will not begin this expression until the previous request on
-    /// the same stream has finished.
-    pub async fn eval<R: DeserializeOwned>(&self, expr: &str, args: impl Args) -> Result<R> {
-        let sync = self.handle.next_sync();
-        let packet = Request::new(request::EVAL, sync, Some(self.id))
-            .str(key::EXPR, expr)
-            .array(key::TUPLE, &args)?
-            .finish()?;
-        self.handle.request_in(sync, packet, self.tx_generation()).await?.data()
-    }
-
-    /// [`Client::query`] within this stream's ordering and transaction.
-    pub async fn query<T: DeserializeOwned>(
-        &self,
-        sql: &str,
-        params: impl Args,
-    ) -> Result<Rows<T>> {
-        sql::rows(&sql::run_text(&self.handle, Some(self.scope()), sql, params).await?)
-    }
-
-    /// [`Client::execute`] within this stream's ordering and transaction.
-    pub async fn execute(&self, sql: &str, params: impl Args) -> Result<Exec> {
-        sql::exec(&sql::run_text(&self.handle, Some(self.scope()), sql, params).await?)
-    }
-
-    /// Run a prepared statement for its rows, within this stream.
-    pub async fn query_prepared<T: DeserializeOwned>(
-        &self,
-        statement: &Statement,
-        params: impl Args,
-    ) -> Result<Rows<T>> {
-        sql::rows(&statement.run(Some(self.scope()), params).await?)
-    }
-
-    /// Run a prepared statement for its effect, within this stream.
-    pub async fn execute_prepared(&self, statement: &Statement, params: impl Args) -> Result<Exec> {
-        sql::exec(&statement.run(Some(self.scope()), params).await?)
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        if self.in_transaction {
-            // Best-effort: fire a rollback so an abandoned transaction does
-            // not hold locks until its timeout. Nothing to await in Drop,
-            // and no send at all if the transaction's link is already gone.
-            if let Ok(packet) =
-                Request::new(request::ROLLBACK, self.handle.next_sync(), Some(self.id)).finish()
-            {
-                self.handle.fire(packet, Some(self.tx_generation));
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for Stream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Stream")
-            .field("id", &self.id)
-            .field("in_transaction", &self.in_transaction)
-            .finish_non_exhaustive()
+    #[test]
+    fn raw_tuple_preserves_str_and_bin_markers_and_rejects_trailing_data() {
+        let bytes = [0x92, 0xa1, 0xff, 0xc4, 1, 0xff];
+        let tuple = RawTuple::from_bytes(bytes.to_vec()).unwrap();
+        assert_eq!(encode_array(&tuple).unwrap(), bytes);
+        assert!(RawTuple::from_bytes(vec![0x91]).is_err());
+        assert!(RawTuple::from_bytes(vec![0x90, 0x90]).is_err());
+        assert!(RawTuple::from_bytes(vec![0x80]).is_err());
     }
 }

@@ -8,7 +8,7 @@ services:
   tarantool:
     image: tarantool/tarantool:${TARANTOOL_VERSION:-3.8}
     ports:
-      - "3301:3301"
+      - "127.0.0.1:3301:3301"
     environment:
       TT_IPROTO_LISTEN: '[{"uri":"0.0.0.0:3301"}]'
       TT_CREDENTIALS_USERS: '{"tarant":{"password":"tarant","roles":["super"]}}'

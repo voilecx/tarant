@@ -12,6 +12,10 @@ use crate::iproto::ext::DATETIME;
 
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
+// Tarantool's c-dt stores a signed 32-bit Rata Die day, with day 719163
+// at the Unix epoch. Both boundaries are at midnight, not end of day.
+const MIN_EPOCH: i64 = -185_604_722_870_400;
+const MAX_EPOCH: i64 = 185_480_451_417_600;
 
 /// A point in time with nanosecond precision, plus the zone it was written in.
 ///
@@ -22,6 +26,13 @@ const SECONDS_PER_DAY: i64 = 86_400;
 ///
 /// Converts to and from [`SystemTime`]; with the `time`, `chrono` and `jiff`
 /// features, to and from their datetime types as well.
+/// `chrono` and the wire format preserve extended nanoseconds for leap
+/// seconds; other targets return [`DatetimeError`] rather than carrying
+/// a leap second into the next minute. Offsets are stored in whole minutes.
+///
+/// Encoding with serde or `Value::try_from(moment)` checks the server's UTC
+/// seconds range (`-185604722870400..=185480451417600`), offset (`-12:00`
+/// through `+14:00`) and zone index (`0..=1024`).
 ///
 /// ```
 /// use tarant::Datetime;
@@ -66,7 +77,8 @@ impl Datetime {
         self.epoch
     }
 
-    /// The sub-second part, in nanoseconds (`0..1_000_000_000`).
+    /// The nanosecond field (`0..2_000_000_000`). Values at or above one
+    /// billion represent an extra second without changing [`Self::unix_seconds`].
     pub const fn nanosecond(&self) -> u32 {
         self.nsec
     }
@@ -95,34 +107,55 @@ impl Datetime {
         self
     }
 
-    /// The `MP_DATETIME` payload: seconds, then the optional tail.
-    pub(crate) fn to_payload(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16);
-        out.extend_from_slice(&self.epoch.to_le_bytes());
-        if self.nsec != 0 || self.tz_offset != 0 || self.tz_index != 0 {
-            out.extend_from_slice(&self.nsec.to_le_bytes());
-            out.extend_from_slice(&self.tz_offset.to_le_bytes());
-            out.extend_from_slice(&self.tz_index.to_le_bytes());
+    const fn validate(self) -> Result<Self, DatetimeError> {
+        if self.epoch < MIN_EPOCH || self.epoch > MAX_EPOCH {
+            return Err(DatetimeError("epoch out of range"));
         }
-        out
+        if self.nsec >= 2 * NANOS_PER_SECOND {
+            return Err(DatetimeError("nanoseconds out of range"));
+        }
+        if self.tz_offset < -12 * 60 || self.tz_offset > 14 * 60 {
+            return Err(DatetimeError("zone offset out of range"));
+        }
+        if self.tz_index < 0 || self.tz_index > 1024 {
+            return Err(DatetimeError("zone index out of range"));
+        }
+        Ok(self)
+    }
+
+    const fn reject_leap_second(self) -> Result<(), DatetimeError> {
+        if self.nsec >= NANOS_PER_SECOND {
+            return Err(DatetimeError("target cannot represent leap seconds"));
+        }
+        Ok(())
+    }
+
+    /// The `MP_DATETIME` payload: seconds, then the optional tail.
+    fn payload(self, out: &mut [u8; 16]) -> Result<&[u8], DatetimeError> {
+        self.validate()?;
+        out[..8].copy_from_slice(&self.epoch.to_le_bytes());
+        if self.nsec == 0 && self.tz_offset == 0 && self.tz_index == 0 {
+            return Ok(&out[..8]);
+        }
+        out[8..12].copy_from_slice(&self.nsec.to_le_bytes());
+        out[12..14].copy_from_slice(&self.tz_offset.to_le_bytes());
+        out[14..].copy_from_slice(&self.tz_index.to_le_bytes());
+        Ok(out)
     }
 
     /// Decode an `MP_DATETIME` payload of 8 or 16 bytes.
-    pub(crate) fn from_payload(payload: &[u8]) -> Result<Self, DatetimeError> {
-        let seconds = |b: &[u8]| i64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
-        match payload.len() {
-            8 => Ok(Self::from_unix(seconds(payload), 0)),
-            16 => {
-                let nsec = u32::from_le_bytes(payload[8..12].try_into().expect("4 bytes"));
-                let tz_offset = i16::from_le_bytes(payload[12..14].try_into().expect("2 bytes"));
-                let tz_index = i16::from_le_bytes(payload[14..16].try_into().expect("2 bytes"));
-                if nsec >= NANOS_PER_SECOND {
-                    return Err(DatetimeError("nanoseconds out of range"));
-                }
-                Ok(Self { epoch: seconds(payload), nsec, tz_offset, tz_index })
-            }
-            _ => Err(DatetimeError("payload is not 8 or 16 bytes")),
+    fn from_payload(payload: &[u8]) -> Result<Self, DatetimeError> {
+        if !matches!(payload.len(), 8 | 16) {
+            return Err(DatetimeError("payload is not 8 or 16 bytes"));
         }
+        let epoch = i64::from_le_bytes(payload[..8].try_into().expect("8 bytes"));
+        let mut value = Self { epoch, ..Self::UNIX_EPOCH };
+        if payload.len() == 16 {
+            value.nsec = u32::from_le_bytes(payload[8..12].try_into().expect("4 bytes"));
+            value.tz_offset = i16::from_le_bytes(payload[12..14].try_into().expect("2 bytes"));
+            value.tz_index = i16::from_le_bytes(payload[14..].try_into().expect("2 bytes"));
+        }
+        value.validate()
     }
 }
 
@@ -143,12 +176,16 @@ impl fmt::Display for Datetime {
             year.abs(),
             second_of_day / 3600,
             second_of_day / 60 % 60,
-            second_of_day % 60
+            second_of_day % 60 + i64::from(self.nsec / NANOS_PER_SECOND)
         )?;
-        if self.nsec != 0 {
-            let fraction = format!("{:09}", self.nsec);
-            out.push('.');
-            out.push_str(fraction.trim_end_matches('0'));
+        let mut fraction = self.nsec % NANOS_PER_SECOND;
+        if fraction != 0 {
+            let mut width = 9;
+            while fraction % 10 == 0 {
+                fraction /= 10;
+                width -= 1;
+            }
+            write!(out, ".{fraction:0width$}")?;
         }
         if self.tz_offset == 0 {
             out.push('Z');
@@ -237,8 +274,9 @@ impl From<SystemTime> for Datetime {
 impl TryFrom<Datetime> for SystemTime {
     type Error = DatetimeError;
 
-    /// Fails only for instants the platform's `SystemTime` cannot represent.
+    /// Fails for leap seconds and instants outside the platform's range.
     fn try_from(value: Datetime) -> Result<Self, DatetimeError> {
+        value.reject_leap_second()?;
         let out_of_range = DatetimeError("out of range for SystemTime");
         let nanos = Duration::from_nanos(u64::from(value.nsec));
         let seconds = Duration::from_secs(value.epoch.unsigned_abs());
@@ -252,20 +290,23 @@ impl TryFrom<Datetime> for SystemTime {
 
 impl Serialize for Datetime {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        ext::serialize(DATETIME, &(*self).to_payload(), s)
+        let mut out = [0; 16];
+        let payload = self.payload(&mut out).map_err(serde::ser::Error::custom)?;
+        ext::serialize(DATETIME, payload, s)
     }
 }
 
 impl<'de> Deserialize<'de> for Datetime {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let payload = ext::deserialize_tagged(d, DATETIME, "a datetime")?;
-        Self::from_payload(&payload).map_err(serde::de::Error::custom)
+        ext::deserialize_tagged(d, DATETIME, "a datetime", Self::from_payload)
     }
 }
 
-impl From<Datetime> for rmpv::Value {
-    fn from(value: Datetime) -> Self {
-        Self::Ext(DATETIME, value.to_payload())
+impl TryFrom<Datetime> for rmpv::Value {
+    type Error = DatetimeError;
+
+    fn try_from(value: Datetime) -> Result<Self, DatetimeError> {
+        Ok(Self::Ext(DATETIME, value.payload(&mut [0; 16])?.to_vec()))
     }
 }
 
@@ -293,12 +334,14 @@ impl TryFrom<Datetime> for time::OffsetDateTime {
     type Error = DatetimeError;
 
     fn try_from(value: Datetime) -> Result<Self, DatetimeError> {
+        value.reject_leap_second()?;
         let nanos = i128::from(value.epoch) * i128::from(NANOS_PER_SECOND) + i128::from(value.nsec);
         let utc = Self::from_unix_timestamp_nanos(nanos)
             .map_err(|_| DatetimeError("out of range for time::OffsetDateTime"))?;
         let offset = time::UtcOffset::from_whole_seconds(i32::from(value.tz_offset) * 60)
             .map_err(|_| DatetimeError("offset out of range for time::UtcOffset"))?;
-        Ok(utc.to_offset(offset))
+        utc.checked_to_offset(offset)
+            .ok_or(DatetimeError("local datetime out of range for time::OffsetDateTime"))
     }
 }
 
@@ -307,8 +350,12 @@ impl<Tz: chrono::TimeZone> From<chrono::DateTime<Tz>> for Datetime {
     fn from(value: chrono::DateTime<Tz>) -> Self {
         use chrono::Offset;
         let minutes = value.offset().fix().local_minus_utc() / 60;
-        Self::from_unix(value.timestamp(), value.timestamp_subsec_nanos())
-            .with_tz_offset(i16::try_from(minutes).unwrap_or(0))
+        Self {
+            epoch: value.timestamp(),
+            nsec: value.timestamp_subsec_nanos(),
+            tz_offset: i16::try_from(minutes).expect("chrono offsets are under 24 hours"),
+            tz_index: 0,
+        }
     }
 }
 
@@ -357,6 +404,7 @@ impl TryFrom<Datetime> for jiff::Timestamp {
     type Error = DatetimeError;
 
     fn try_from(value: Datetime) -> Result<Self, DatetimeError> {
+        value.reject_leap_second()?;
         Self::new(value.epoch, i32::try_from(value.nsec).expect("0..1e9"))
             .map_err(|_| DatetimeError("out of range for jiff::Timestamp"))
     }
@@ -412,6 +460,10 @@ mod tests {
         assert_eq!(back.tz_offset_minutes(), -330);
         assert_eq!(back.tz_index(), 7);
         assert_eq!(back.nanosecond(), 999_999_999);
+        let streamed: Datetime = rmp_serde::from_read(bytes.as_slice()).unwrap();
+        assert_eq!(streamed, moment);
+        let dynamic = rmpv::Value::try_from(moment).unwrap();
+        assert_eq!(rmpv::ext::from_value::<Datetime>(dynamic).unwrap(), moment);
     }
 
     #[test]
@@ -440,11 +492,76 @@ mod tests {
     }
 
     #[test]
+    fn preserves_extended_nanoseconds_without_carrying_into_the_next_minute() {
+        let mut bytes = [0; 18];
+        bytes[..2].copy_from_slice(&[0xd8, 4]);
+        bytes[2..10].copy_from_slice(&1_483_228_799_i64.to_le_bytes());
+        bytes[10..14].copy_from_slice(&1_500_000_000_u32.to_le_bytes());
+        let leap: Datetime = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(leap.to_string(), "2016-12-31T23:59:60.5Z");
+        assert_eq!(leap.nanosecond(), 1_500_000_000);
+        assert_eq!(rmp_serde::to_vec(&leap).unwrap(), bytes);
+        assert!(leap < Datetime::from_unix(1_483_228_800, 0));
+        assert!(SystemTime::try_from(leap).is_err());
+        #[cfg(feature = "time")]
+        assert!(time::OffsetDateTime::try_from(leap).is_err());
+        #[cfg(feature = "jiff")]
+        assert!(jiff::Timestamp::try_from(leap).is_err());
+        #[cfg(feature = "chrono")]
+        {
+            let chrono = chrono::DateTime::<chrono::FixedOffset>::try_from(leap).unwrap();
+            assert_eq!(chrono.timestamp(), 1_483_228_799);
+            assert_eq!(chrono.timestamp_subsec_nanos(), 1_500_000_000);
+            assert_eq!(Datetime::from(chrono), leap);
+        }
+    }
+
+    #[cfg(feature = "time")]
+    #[test]
+    fn rejects_offsets_that_overflow_the_local_date() {
+        let first = time::Date::MIN.midnight().assume_utc();
+        let last = time::Date::MAX.with_hms(23, 59, 59).unwrap().assume_utc();
+        for (utc, offset) in [(first, -60), (last, 60)] {
+            let datetime = Datetime::from(utc);
+            assert_eq!(time::OffsetDateTime::try_from(datetime).unwrap(), utc);
+            assert!(time::OffsetDateTime::try_from(datetime.with_tz_offset(offset)).is_err());
+        }
+    }
+
+    #[test]
+    fn wire_bounds_apply_to_short_and_long_forms_and_dynamic_values() {
+        for epoch in [MIN_EPOCH, MAX_EPOCH] {
+            for minutes in [-720, 840] {
+                let dt =
+                    Datetime { epoch, nsec: 1_999_999_999, tz_offset: minutes, tz_index: 1024 };
+                let value = rmpv::Value::try_from(dt).unwrap();
+                let decoded = Datetime::try_from(&value).unwrap();
+                assert_eq!(decoded, dt);
+                assert_eq!(decoded.tz_index(), 1024);
+                assert_eq!(decoded.tz_offset_minutes(), minutes);
+            }
+        }
+        for epoch in [MIN_EPOCH - 1, MAX_EPOCH + 1] {
+            assert!(Datetime::from_payload(&epoch.to_le_bytes()).is_err());
+            assert!(rmpv::Value::try_from(Datetime::from_unix(epoch, 0)).is_err());
+        }
+        for (minutes, index) in [(-721_i16, 0_i16), (841, 0), (0, -1), (0, 1025)] {
+            let dt = Datetime::UNIX_EPOCH.with_tz_offset(minutes).with_tz_index(index);
+            assert!(rmp_serde::to_vec(&dt).is_err());
+            assert!(rmpv::Value::try_from(dt).is_err());
+            let mut payload = [0; 16];
+            payload[12..14].copy_from_slice(&minutes.to_le_bytes());
+            payload[14..].copy_from_slice(&index.to_le_bytes());
+            assert!(Datetime::from_payload(&payload).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_malformed_payloads() {
         assert!(Datetime::from_payload(&[0; 7]).is_err());
         assert!(Datetime::from_payload(&[0; 12]).is_err());
         let mut too_many_nanos = [0u8; 16];
-        too_many_nanos[8..12].copy_from_slice(&NANOS_PER_SECOND.to_le_bytes());
+        too_many_nanos[8..12].copy_from_slice(&(2 * NANOS_PER_SECOND).to_le_bytes());
         assert!(Datetime::from_payload(&too_many_nanos).is_err());
     }
 }

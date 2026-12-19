@@ -15,18 +15,21 @@ use rmpv::Value;
 use tarant::{Client, ConnectOptions, Error, Isolation, Reconnect};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
 mod ty {
     pub const EVAL: u64 = 0x08;
+    pub const PREPARE: u64 = 0x0d;
     pub const BEGIN: u64 = 0x0e;
     pub const COMMIT: u64 = 0x0f;
     pub const ROLLBACK: u64 = 0x10;
     pub const PING: u64 = 0x40;
     pub const ID: u64 = 0x49;
     pub const WATCH: u64 = 0x4a;
+    pub const UNWATCH: u64 = 0x4b;
+    pub const CHUNK: u64 = 0x80;
     pub const EVENT: u64 = 0x4c;
 }
 
@@ -34,6 +37,7 @@ mod ty {
 struct Frame {
     ty: u64,
     sync: u64,
+    stream_id: u64,
     body: Value,
 }
 
@@ -108,14 +112,16 @@ impl Conn {
         let body = rmpv::decode::read_value(&mut slice).expect("body map");
         let mut ty = None;
         let mut sync = 0;
+        let mut stream_id = 0;
         for (k, v) in header.as_map().expect("header is a map") {
             match k.as_u64() {
                 Some(0x00) => ty = v.as_u64(),
                 Some(0x01) => sync = v.as_u64().unwrap_or(0),
+                Some(0x0a) => stream_id = v.as_u64().expect("stream id"),
                 _ => {}
             }
         }
-        Some(Frame { ty: ty.expect("request type"), sync, body })
+        Some(Frame { ty: ty.expect("request type"), sync, stream_id, body })
     }
 
     /// Read the next frame a test cares about. The client's housekeeping
@@ -164,6 +170,10 @@ impl Conn {
     async fn handshake(&mut self) {
         let frame = self.read_frame().await.expect("IPROTO_ID");
         assert_eq!(frame.ty, ty::ID, "first request must be IPROTO_ID");
+        let fields = frame.body.as_map().unwrap();
+        assert_eq!(fields.len(), 2);
+        assert!(fields.iter().any(|(k, v)| k.as_u64() == Some(0x54) && v.as_u64().is_some()));
+        assert!(fields.iter().any(|(k, v)| k.as_u64() == Some(0x55) && v.as_array().is_some()));
         let mut body = Vec::new();
         rmpv::encode::write_value(
             &mut body,
@@ -232,6 +242,249 @@ impl FakeServer {
             .connect_timeout(Duration::from_secs(2))
             .request_timeout(Duration::from_secs(3))
     }
+}
+
+fn reconnecting(server: &FakeServer) -> ConnectOptions {
+    server.options().reconnect(Reconnect::Backoff {
+        min: Duration::from_millis(20),
+        max: Duration::from_millis(200),
+    })
+}
+
+async fn answer_begin(conn: &mut Conn) -> u64 {
+    let frame = conn.next().await.unwrap();
+    assert_eq!(frame.ty, ty::BEGIN);
+    assert_ne!(frame.stream_id, 0);
+    conn.ok(frame.sync).await;
+    frame.stream_id
+}
+
+#[tokio::test]
+async fn dropping_transaction_rolls_back_its_stream() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let mut stream = client.stream();
+        let (result, id) = tokio::join!(stream.begin(Isolation::Default), answer_begin(&mut conn));
+        result.unwrap();
+        drop(stream);
+        let rollback = conn.next().await.unwrap();
+        assert_eq!((rollback.ty, rollback.stream_id), (ty::ROLLBACK, id));
+        conn.ok(rollback.sync).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_rollback_cannot_escape_into_autocommit() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let mut stream = client.stream();
+        let (result, id) = tokio::join!(stream.begin(Isolation::Default), answer_begin(&mut conn));
+        result.unwrap();
+        let rollback = tokio::select! {
+            result = stream.rollback() => panic!("premature rollback: {result:?}"),
+            frame = conn.next() => frame.unwrap(),
+        };
+        assert_eq!((rollback.ty, rollback.stream_id), (ty::ROLLBACK, id));
+        conn.ok(rollback.sync).await;
+        let result = stream.eval::<()>("box.space.t:insert{1}", ()).await;
+        assert!(matches!(
+            result,
+            Err(Error::TransactionOutcomeUnknown | Error::TransactionAborted)
+        ));
+        let (ping, ()) = tokio::join!(client.ping(), async {
+            let frame = conn.next().await.unwrap();
+            assert_eq!(frame.ty, ty::PING);
+            conn.ok(frame.sync).await;
+        });
+        ping.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn begin_during_reconnect_never_reaches_replacement() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, conn) = connect(&server, reconnecting(&server)).await;
+        drop(conn);
+        let mut replacement = server.accept_raw().await;
+        let mut stream = client.stream();
+        let (begin, ()) =
+            tokio::join!(biased; stream.begin(Isolation::Default), serve(&mut replacement));
+        assert!(matches!(begin, Err(Error::Closed | Error::TransactionAborted)));
+        drop(stream);
+        let (ping, ()) = tokio::join!(client.ping(), async {
+            let frame = replacement.next().await.unwrap();
+            assert_eq!(frame.ty, ty::PING);
+            replacement.ok(frame.sync).await;
+        });
+        ping.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_subscription_unwatches_without_first_event() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let watch = tokio::select! {
+            _ = client.watch("pending") => panic!("watch resolved before first event"),
+            frame = conn.next() => frame.unwrap(),
+        };
+        assert_eq!(watch.ty, ty::WATCH);
+        let unwatch = conn.next().await.unwrap();
+        assert_eq!(unwatch.ty, ty::UNWATCH);
+        assert_eq!(unwatch.body, watch.body);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn new_watcher_waits_for_replacement_value() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, reconnecting(&server)).await;
+        let (first, ()) = tokio::join!(client.watch("k"), async {
+            assert_eq!(conn.next().await.unwrap().ty, ty::WATCH);
+            conn.event("k", Value::from(1)).await;
+            assert_eq!(conn.next().await.unwrap().ty, ty::WATCH);
+        });
+        let first = first.unwrap();
+        assert_eq!(first.get::<u8>().unwrap(), 1);
+        drop(conn);
+        let mut conn = accept_ready(&server).await;
+        assert_eq!(conn.next().await.unwrap().ty, ty::WATCH);
+        let mut second = std::pin::pin!(client.watch("k"));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("stale watch resolved before replacement event"),
+            () = tokio::task::yield_now() => {}
+        }
+        conn.event("k", Value::from(2)).await;
+        assert_eq!(second.await.unwrap().get::<u8>().unwrap(), 2);
+        assert_eq!(first.get::<u8>().unwrap(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn push_call_keeps_connection_alive_without_client() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let mut call = client.eval_with_pushes::<(u8,)>("return 2", ()).await.unwrap();
+        let frame = conn.next().await.unwrap();
+        drop(client);
+        conn.write_frame(ty::CHUNK, frame.sync, &[0x81, 0x30, 0x91, 1]).await;
+        assert_eq!(call.next_push::<u8>().await.unwrap(), Some(1));
+        conn.write_frame(0, frame.sync, &[0x81, 0x30, 0x91, 2]).await;
+        assert_eq!(call.finish().await.unwrap(), (2,));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_push_call_times_out_while_reading() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let options = server.options().request_timeout(Duration::from_millis(200));
+        let (client, mut conn) = connect(&server, options).await;
+        let mut call = client.eval_with_pushes::<()>("return", ()).await.unwrap();
+        assert_eq!(conn.next().await.unwrap().ty, ty::EVAL);
+        assert!(matches!(call.next_push::<u8>().await, Err(Error::Timeout(_))));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn silent_replacement_gets_its_own_keepalive_probe() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let options = reconnecting(&server).keepalive(Duration::from_millis(100));
+        let (_client, mut conn) = connect(&server, options).await;
+        assert_eq!(conn.next().await.unwrap().ty, ty::PING);
+        drop(conn);
+        let mut conn = accept_ready(&server).await;
+        // Do not send even the initial shutdown event: any incoming packet
+        // could mask a stale outstanding keepalive from the original link.
+        loop {
+            let frame = conn.read_frame().await.expect("closed before probing replacement");
+            if frame.ty == ty::PING {
+                conn.ok(frame.sync).await;
+                break;
+            }
+            assert!(Conn::is_shutdown_watch(&frame));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn admission_under_backpressure_obeys_request_deadline() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let options = reconnecting(&server).request_timeout(Duration::from_millis(200));
+        let (client, conn) = connect(&server, options).await;
+        drop(conn);
+        let _stalled = server.accept_raw().await;
+        // Exceed both the deferred queue and command channel while the
+        // greeting is withheld. No waiter should need a successful redial.
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..10_000 {
+            let client = client.clone();
+            requests.spawn(async move { client.ping().await });
+        }
+        timeout(Duration::from_secs(1), async {
+            while let Some(result) = requests.join_next().await {
+                assert!(matches!(result.unwrap(), Err(Error::Timeout(_))));
+            }
+        })
+        .await
+        .expect("admission waited for the two-second handshake timeout");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unknown_id_falls_back_without_advertising_transactions() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = tokio::join!(Client::with_options(server.options()), async {
+            let mut conn = server.accept_raw().await;
+            conn.write_greeting().await;
+            let id = conn.read_frame().await.unwrap();
+            assert_eq!(id.ty, ty::ID);
+            // ER_UNKNOWN_REQUEST_TYPE (48), as on a pre-ID server.
+            conn.write_frame(0x8030, id.sync, &[0x81, 0x31, 0xa2, b'I', b'D']).await;
+            conn
+        });
+        let client = client.unwrap();
+        assert!(matches!(
+            client.stream().begin(Isolation::Default).await,
+            Err(Error::Unsupported(_))
+        ));
+        let (ping, ()) = tokio::join!(client.ping(), async {
+            let frame = conn.read_frame().await.unwrap();
+            assert_eq!(frame.ty, ty::PING);
+            conn.ok(frame.sync).await;
+        });
+        ping.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 /// Greet then handshake, in the order `connect` expects.
@@ -413,13 +666,10 @@ async fn timed_out_deferred_request_is_not_sent() {
         let (client, conn) = connect(&server, options).await;
         drop(conn);
 
-        // Second accept stalls the greeting for 400 ms: a request issued in
-        // the gap sits deferred through its whole timeout window.
+        // Withhold the greeting until the deferred request expires.
         let mut conn = server.accept_raw().await;
-        sleep(Duration::from_millis(150)).await;
         let err = client.ping().await.unwrap_err();
         assert!(matches!(err, Error::Timeout(_)), "expected Timeout, got {err:?}");
-        sleep(Duration::from_millis(250)).await; // 400 ms of stalled greeting
         conn.write_greeting().await;
         conn.handshake().await;
 
@@ -444,15 +694,18 @@ async fn close_lets_in_flight_requests_finish() {
         let frame = conn.next().await.unwrap();
         assert_eq!(frame.ty, ty::PING);
 
-        let closer = tokio::spawn({
-            let client = client.clone();
-            async move { client.close().await }
-        });
-        sleep(Duration::from_millis(100)).await;
+        let mut first = std::pin::pin!(client.close());
+        let mut second = std::pin::pin!(client.close());
+        tokio::select! {
+            biased;
+            () = &mut first => panic!("close returned with an outstanding ping"),
+            () = &mut second => panic!("concurrent close skipped draining"),
+            () = tokio::task::yield_now() => {}
+        }
         conn.ok(frame.sync).await;
-
+        tokio::join!(first, second);
         ping.await.unwrap().expect("in-flight ping finishes");
-        closer.await.unwrap();
+        assert!(conn.closed(Duration::from_secs(1)).await);
         assert!(matches!(client.ping().await, Err(Error::Closed)));
     })
     .await
@@ -469,6 +722,13 @@ async fn graceful_shutdown_reconnects() {
         });
         let (client, mut conn) = connect(&server, options).await;
 
+        let subscription = conn.read_frame().await.unwrap();
+        assert_eq!(subscription.ty, ty::WATCH);
+        assert!(Conn::is_shutdown_watch(&subscription));
+        conn.event("box.shutdown", Value::from(false)).await;
+        let ack = conn.read_frame().await.unwrap();
+        assert_eq!(ack.ty, ty::WATCH);
+        assert!(Conn::is_shutdown_watch(&ack));
         conn.event("box.shutdown", Value::from(true)).await;
         assert!(conn.closed(Duration::from_secs(2)).await, "client must close the socket");
 
@@ -487,24 +747,218 @@ async fn graceful_shutdown_reconnects() {
 }
 
 #[tokio::test]
-async fn requests_are_batched() {
+async fn commit_cancelled_after_dispatch_cannot_be_retried() {
     timeout(LIMIT, async {
         let server = FakeServer::new().await;
-        let options = server.options();
-        let (client, mut conn) = connect(&server, options).await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let mut tx = client.stream();
+        let (result, id) = tokio::join!(tx.begin(Isolation::Default), answer_begin(&mut conn));
+        result.unwrap();
+        let commit = tokio::select! {
+            reply = tx.commit() => panic!("commit finished before response: {reply:?}"),
+            frame = conn.next() => frame.unwrap(),
+        };
+        assert_eq!((commit.ty, commit.stream_id), (ty::COMMIT, id));
+        conn.write_frame(0x80e7, commit.sync, &ok_body()).await;
+        assert!(matches!(tx.commit().await, Err(Error::TransactionOutcomeUnknown)));
+        assert!(matches!(tx.eval::<()>("return", ()).await, Err(Error::TransactionOutcomeUnknown)));
+        let (cleanup, ()) = tokio::join!(tx.rollback(), async {
+            let frame = conn.next().await.unwrap();
+            assert_eq!((frame.ty, frame.stream_id), (ty::ROLLBACK, id));
+            conn.ok(frame.sync).await;
+        });
+        assert!(matches!(cleanup, Err(Error::TransactionOutcomeUnknown)));
+    })
+    .await
+    .unwrap();
+}
 
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..200 {
+async fn prepared(conn: &mut Conn, sync: u64, id: u8) {
+    conn.write_frame(0, sync, &[0x82, 0x43, id, 0x34, 0]).await;
+}
+
+async fn released(conn: &mut Conn, id: u8) {
+    let frame = conn.next().await.unwrap();
+    assert_eq!(frame.ty, ty::PREPARE);
+    assert_eq!(frame.body, Value::Map(vec![(Value::from(0x43), Value::from(id))]));
+    conn.ok(frame.sync).await;
+}
+
+#[tokio::test]
+async fn shared_and_abandoned_prepares_release_exactly_once() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let (one, two, ()) =
+            tokio::join!(client.prepare("SELECT 1"), client.prepare("SELECT 1"), async {
+                let frame = conn.next().await.unwrap();
+                assert_eq!(frame.ty, ty::PREPARE);
+                prepared(&mut conn, frame.sync, 42).await;
+            });
+        one.unwrap().unprepare().await.unwrap();
+        let (result, ()) = tokio::join!(two.unwrap().unprepare(), released(&mut conn, 42));
+        result.unwrap();
+        let frame = tokio::select! {
+            reply = client.prepare("SELECT 2") => panic!("premature PREPARE: {reply:?}"),
+            frame = conn.next() => frame.unwrap(),
+        };
+        assert_eq!(frame.ty, ty::PREPARE);
+        prepared(&mut conn, frame.sync, 43).await;
+        released(&mut conn, 43).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_releases_capacity_without_a_reply() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) =
+            connect(&server, server.options().max_in_flight(1).max_queued_bytes(128)).await;
+        assert!(matches!(
+            client.eval::<()>("return ...", "x".repeat(256)).await,
+            Err(Error::InvalidInput(_))
+        ));
+        let lost = tokio::select! {
+            reply = client.ping() => panic!("premature reply: {reply:?}"),
+            frame = conn.next() => frame.unwrap(),
+        };
+        let (result, ()) = tokio::join!(client.ping(), async {
+            let frame = conn.next().await.unwrap();
+            assert_ne!(lost.sync, frame.sync);
+            conn.ok(lost.sync).await;
+            conn.ok(frame.sync).await;
+        });
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn version_can_decrease_on_another_session() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, reconnecting(&server)).await;
+        let old = client.schema_token();
+        let (ping, ()) = tokio::join!(client.ping(), async {
+            let frame = conn.next().await.unwrap();
+            let sync = u8::try_from(frame.sync).unwrap();
+            conn.stream
+                .write_all(&[0xce, 0, 0, 0, 8, 0x83, 0, 0, 1, sync, 5, 99, 0x80])
+                .await
+                .unwrap();
+        });
+        ping.unwrap();
+        assert_eq!(client.schema_token().version, 99);
+        drop(conn);
+        let mut conn = accept_ready(&server).await;
+        let (ping, ()) = tokio::join!(client.ping(), async {
+            let frame = conn.next().await.unwrap();
+            let sync = u8::try_from(frame.sync).unwrap();
+            conn.stream
+                .write_all(&[0xce, 0, 0, 0, 8, 0x83, 0, 0, 1, sync, 5, 3, 0x80])
+                .await
+                .unwrap();
+        });
+        ping.unwrap();
+        assert_ne!(client.schema_token().generation, old.generation);
+        assert_eq!(client.schema_version(), 3);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn close_interrupts_a_stalled_writer_and_redial() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let options = reconnecting(&server).request_timeout(Duration::from_millis(300));
+        let (client, mut conn) = connect(&server, options.clone()).await;
+        let operation = tokio::spawn({
             let client = client.clone();
-            set.spawn(async move { client.ping().await });
+            async move { client.eval::<()>("return ...", "x".repeat(12 * 1024 * 1024)).await }
+        });
+        let watch = conn.read_frame().await.unwrap();
+        assert!(Conn::is_shutdown_watch(&watch));
+        let mut prefix = [0; 5];
+        conn.stream.read_exact(&mut prefix).await.unwrap();
+        assert!(u32::from_be_bytes(prefix[1..].try_into().unwrap()) > 1024 * 1024);
+        timeout(Duration::from_secs(2), client.close()).await.expect("close blocked by flush");
+        assert!(matches!(operation.await.unwrap(), Err(Error::Closed | Error::Timeout(_))));
+        let (client, original) = connect(&server, options).await;
+        drop(original);
+        let mut reconnect = server.accept_raw().await;
+        timeout(Duration::from_secs(1), client.close()).await.expect("close blocked by handshake");
+        assert!(reconnect.closed(Duration::from_secs(1)).await);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_statement_is_prepared_before_execution_on_replacement() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, reconnecting(&server)).await;
+        let (statement, ()) = tokio::join!(client.prepare("SELECT 1"), async {
+            let frame = conn.next().await.unwrap();
+            prepared(&mut conn, frame.sync, 40).await;
+        });
+        let statement = statement.unwrap();
+        drop(conn);
+        let mut conn = accept_ready(&server).await;
+        let watch = conn.read_frame().await.unwrap();
+        assert!(Conn::is_shutdown_watch(&watch));
+        let (rows, ()) = tokio::join!(statement.query::<(u8,)>(()), async {
+            let prepare = conn.next().await.unwrap();
+            assert_eq!(prepare.ty, ty::PREPARE);
+            prepared(&mut conn, prepare.sync, 41).await;
+            let exec = conn.next().await.unwrap();
+            assert_eq!(exec.ty, 0x0b);
+            assert!(exec.body.as_map().unwrap().contains(&(Value::from(0x43), Value::from(41))));
+            conn.write_frame(0, exec.sync, &[0x81, 0x30, 0x91, 0x91, 1]).await;
+        });
+        assert_eq!(rows.unwrap().rows, [(1,)]);
+        let (cleanup, ()) = tokio::join!(statement.unprepare(), released(&mut conn, 41));
+        cleanup.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_requests_route_reversed_replies_by_sync() {
+    timeout(LIMIT, async {
+        let server = FakeServer::new().await;
+        let (client, mut conn) = connect(&server, server.options()).await;
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..200u8 {
+            let client = client.clone();
+            set.spawn(async move {
+                let (actual,) = client.eval::<(u8,)>("return ...", (n,)).await.unwrap();
+                assert_eq!(actual, n);
+            });
         }
+        let mut replies = Vec::new();
         for _ in 0..200 {
             let frame = conn.next().await.unwrap();
-            assert_eq!(frame.ty, ty::PING);
-            conn.ok(frame.sync).await;
+            assert_eq!(frame.ty, ty::EVAL);
+            let (_, args) = frame
+                .body
+                .as_map()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.as_u64() == Some(0x21))
+                .unwrap();
+            replies.push((frame.sync, u8::try_from(args[0].as_u64().unwrap()).unwrap()));
+        }
+        for (sync, n) in replies.into_iter().rev() {
+            conn.write_frame(0, sync, &[0x81, 0x30, 0x91, 0xcc, n]).await;
         }
         while let Some(result) = set.join_next().await {
-            result.unwrap().expect("ping");
+            result.unwrap();
         }
     })
     .await

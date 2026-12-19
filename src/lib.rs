@@ -29,12 +29,12 @@
 //!
 //! * **One connection, many requests.** A [`Client`] is a cheap handle onto a
 //!   background task that owns the socket. Requests are pipelined and matched
-//!   to replies by their `sync`, so concurrent callers never queue behind one
-//!   another. Cloning a `Client` shares that connection.
+//!   to replies by their `sync`. Bounded queues apply backpressure under load.
+//!   Cloning a `Client` shares that connection.
 //! * **Types at the boundary.** A tuple is anything `serde` turns into a
 //!   `MessagePack` array: a struct, a tuple, a `Vec`. Keys ([`Key`]), call
-//!   arguments ([`Args`]) and field operations ([`Update`]) are checked by the
-//!   compiler before a byte reaches the wire.
+//!   arguments ([`Args`]) and field operations ([`Update`]) use typed builders;
+//!   the server validates field types against the space format.
 //! * **Errors you can branch on.** A server rejection arrives as
 //!   [`ServerError`] carrying the numeric [`ErrorCode`] and the full error
 //!   stack — match on `ErrorCode::TUPLE_FOUND`, never on a message string.
@@ -57,8 +57,8 @@
 //! # Compatibility
 //!
 //! Requires Tarantool 3.0 or later for space operations: the client addresses
-//! spaces and indexes by name, which the protocol gained in 3.0, so there is
-//! no schema fetch and no id cache to go stale. Against 2.10–2.11, `call`,
+//! spaces and indexes by name, which the protocol gained in 3.0. Exact
+//! lookups also check primary key arity. Against 2.10–2.11, `call`,
 //! `eval`, transactions and watchers still work; [`Client::server_info`]
 //! reports what the handshake negotiated.
 
@@ -79,21 +79,32 @@ mod update;
 mod watcher;
 
 pub use client::{
-    Client, Index, Page, Paged, PushCall, Select, ServerInfo, Space, Stream, TxOptions,
+    Client, Index, Page, Paged, PushCall, RawTuple, Select, ServerInfo, Space, Stream, StreamSpace,
+    TxOptions,
 };
 pub use error::{Error, ErrorCode, Result, ServerError};
 pub use iproto::{Feature, Isolation, Iter};
 pub use options::{ConnectOptions, DEFAULT_PORT, Reconnect};
-pub use tuple::{Args, Key};
+pub use tuple::{Args, Key, NamedArg};
 pub use types::{Datetime, Decimal, Interval, Uuid};
 pub use update::{FieldRef, Update};
 pub use watcher::Watcher;
 
 /// A dynamically typed `MessagePack` value, re-exported from [`rmpv`].
 ///
-/// Use it where the tuple shape is not known at compile time — a generic
-/// admin tool, a migration script — and a concrete `struct` everywhere else.
+/// Use it for dynamic data. Invalid UTF-8 strings can become binary values
+/// through serde; use [`RawTuple`] for byte-preserving migrations.
 pub use rmpv::Value;
+
+/// Cache identity within one client. Invalidate when either field changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SchemaToken {
+    /// Connection generation, incremented even when the schema version repeats.
+    pub generation: u64,
+    /// Highest observed schema version on this link, zero until observed.
+    pub version: u64,
+}
 
 /// The examples in `README.md`, compiled and run as doctests so the front
 /// page cannot drift from the API it advertises.

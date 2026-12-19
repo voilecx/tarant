@@ -35,7 +35,7 @@ pub(crate) fn value_len(buf: &[u8]) -> Result<usize> {
             // ext: length prefix, then one type byte, then the payload
             0xc7 => (1 + read_len(buf, pos, 1)?, 0),
             0xc8 => (1 + read_len(buf, pos, 2)?, 0),
-            0xc9 => (1 + read_len(buf, pos, 4)?, 0),
+            0xc9 => (read_len(buf, pos, 4)?.checked_add(1).ok_or_else(truncated)?, 0),
             0xca | 0xcc | 0xd0 => (if marker == 0xca { 4 } else { 1 }, 0),
             0xcb | 0xcd | 0xd1 => (if marker == 0xcb { 8 } else { 2 }, 0),
             0xce | 0xd2 => (4, 0),
@@ -48,7 +48,7 @@ pub(crate) fn value_len(buf: &[u8]) -> Result<usize> {
             0xdc => (0, read_len(buf, pos, 2)?),
             0xdd => (0, read_len(buf, pos, 4)?),
             0xde => (0, 2 * read_len(buf, pos, 2)?),
-            0xdf => (0, 2 * read_len(buf, pos, 4)?),
+            0xdf => (0, read_len(buf, pos, 4)?.checked_mul(2).ok_or_else(truncated)?),
         };
 
         // Skip the length prefix the match consumed logically but not positionally.
@@ -120,30 +120,57 @@ impl<'a> MapCursor<'a> {
         self.pos
     }
 
+    /// Inspect an option without scanning its potentially large payload.
+    pub(crate) fn peek_key(&self) -> Result<Option<u64>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let mut tail = &self.buf[self.pos..];
+        take_uint(&mut tail).map(Some)
+    }
+
     /// The next entry as `(key, value offset, value bytes)`, or `None` when
     /// the map is exhausted. The offset is relative to the buffer the cursor
     /// was created over, so callers can remember where a value lives
     /// without holding a borrow.
     pub(crate) fn next(&mut self) -> Result<Option<(u64, usize, &'a [u8])>> {
+        self.next_entry(None)
+    }
+
+    /// Only for a frame-bounded body. The consumer must decode the final
+    /// deferred value exactly, including checking for trailing bytes.
+    pub(crate) fn next_entry(
+        &mut self,
+        defer: Option<u8>,
+    ) -> Result<Option<(u64, usize, &'a [u8])>> {
         if self.remaining == 0 {
             return Ok(None);
         }
         self.remaining -= 1;
-        let key_len = value_len(&self.buf[self.pos..])?;
-        let key = read_uint(&self.buf[self.pos..self.pos + key_len])?;
-        self.pos += key_len;
-        let value_len = value_len(&self.buf[self.pos..])?;
-        let offset = self.pos;
-        let value = &self.buf[self.pos..self.pos + value_len];
-        self.pos += value_len;
-        Ok(Some((key, offset, value)))
+        let mut tail = &self.buf[self.pos..];
+        let key = take_uint(&mut tail)?;
+        let offset = self.buf.len() - tail.len();
+        let len = if self.remaining == 0 && defer.map(u64::from) == Some(key) && !tail.is_empty() {
+            tail.len()
+        } else {
+            value_len(tail)?
+        };
+        self.pos = offset + len;
+        Ok(Some((key, offset, &tail[..len])))
     }
 }
 
 /// Decode an unsigned `MessagePack` integer from a complete value slice.
 pub(crate) fn read_uint(value: &[u8]) -> Result<u64> {
     let mut cursor = value;
-    rmp::decode::read_int::<u64, _>(&mut cursor)
+    take_uint(&mut cursor)
+}
+
+fn take_uint(cursor: &mut &[u8]) -> Result<u64> {
+    if !matches!(cursor.first(), Some(0..=0x7f | 0xcc..=0xcf)) {
+        return Err(Error::protocol("expected an unsigned integer"));
+    }
+    rmp::decode::read_int::<u64, _>(cursor)
         .map_err(|_| Error::protocol("expected an unsigned integer"))
 }
 
@@ -158,7 +185,7 @@ pub(crate) fn read_str(value: &[u8]) -> Result<&str> {
 
 /// Like [`read_str`], but invalid UTF-8 becomes U+FFFD instead of an error.
 ///
-/// For text the server produced — error messages, broadcast keys — where
+/// For text the server produced — error messages — where
 /// losing the whole packet over a byte the server wrote helps no one.
 pub(crate) fn read_str_lossy(value: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
     let mut cursor = value;
@@ -209,6 +236,9 @@ mod tests {
 
     #[test]
     fn truncated_input_is_reported() {
+        for marker in [0xc9, 0xdf, 0xdd, 0xdb] {
+            assert!(value_len(&[marker, 0xff, 0xff, 0xff, 0xff]).is_err());
+        }
         let bytes = encoded(&rmpv::Value::from("hello"));
         assert!(value_len(&bytes[..3]).is_err());
         assert!(value_len(&[]).is_err());

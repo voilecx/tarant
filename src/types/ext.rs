@@ -10,9 +10,9 @@
 use std::fmt;
 
 use rmp_serde::MSGPACK_EXT_STRUCT_NAME;
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::Serialize;
+use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 use serde::ser::{SerializeTuple, Serializer};
-use serde::{Deserialize, Serialize};
 
 /// Serialise `payload` as the extension `tag`.
 pub(super) fn serialize<S: Serializer>(tag: i8, payload: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -41,93 +41,74 @@ pub(super) fn serialize<S: Serializer>(tag: i8, payload: &[u8], s: S) -> Result<
     s.serialize_newtype_struct(MSGPACK_EXT_STRUCT_NAME, &Ext { tag, payload })
 }
 
-/// Deserialise any extension as its `(tag, payload)`.
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<(i8, Vec<u8>), D::Error> {
-    d.deserialize_newtype_struct(MSGPACK_EXT_STRUCT_NAME, ExtVisitor)
-}
-
-/// Deserialise the extension `tag`; any other tag is an error naming `what`.
-pub(super) fn deserialize_tagged<'de, D: Deserializer<'de>>(
+/// Parse directly inside the byte visitor so neither borrowed nor transient
+/// payloads need to be copied into a temporary allocation.
+pub(super) fn deserialize_tagged<'de, D: Deserializer<'de>, T, E: fmt::Display>(
     d: D,
     tag: i8,
     what: &'static str,
-) -> Result<Vec<u8>, D::Error> {
-    let (found, payload) = deserialize(d)?;
-    if found == tag {
-        Ok(payload)
-    } else {
-        Err(de::Error::custom(format!(
-            "expected {what} (MessagePack extension type {tag}), found extension type {found}"
-        )))
-    }
+    parse: fn(&[u8]) -> Result<T, E>,
+) -> Result<T, D::Error> {
+    d.deserialize_newtype_struct(MSGPACK_EXT_STRUCT_NAME, ExtVisitor { tag, what, parse })
 }
 
-struct ExtVisitor;
-
-impl<'de> Visitor<'de> for ExtVisitor {
-    type Value = (i8, Vec<u8>);
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a MessagePack extension")
-    }
-
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_tuple(2, PairVisitor)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        PairVisitor.visit_seq(seq)
-    }
+struct ExtVisitor<T, E> {
+    tag: i8,
+    what: &'static str,
+    parse: fn(&[u8]) -> Result<T, E>,
 }
 
-struct PairVisitor;
-
-impl<'de> Visitor<'de> for PairVisitor {
-    type Value = (i8, Vec<u8>);
+impl<'de, T, E: fmt::Display> Visitor<'de> for ExtVisitor<T, E> {
+    type Value = T;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an extension type tag followed by its payload")
+        write!(f, "{} (MessagePack extension type {})", self.what, self.tag)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<T, D::Error> {
+        d.deserialize_tuple(2, self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
         let tag: i8 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-        let payload: Payload =
-            seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-        Ok((tag, payload.0))
+        if tag != self.tag {
+            return Err(de::Error::invalid_value(de::Unexpected::Signed(i64::from(tag)), &self));
+        }
+        seq.next_element_seed(Payload(self.parse))?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))
     }
 }
 
-/// Owned bytes that accept every way a format may hand them over.
-struct Payload(Vec<u8>);
+struct Payload<T, E>(fn(&[u8]) -> Result<T, E>);
 
-impl<'de> Deserialize<'de> for Payload {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct BytesVisitor;
+impl<'de, T, E: fmt::Display> DeserializeSeed<'de> for Payload<T, E> {
+    type Value = T;
 
-        impl<'de> Visitor<'de> for BytesVisitor {
-            type Value = Payload;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<T, D::Error> {
+        d.deserialize_bytes(self)
+    }
+}
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("extension payload bytes")
-            }
+impl<'de, T, E: fmt::Display> Visitor<'de> for Payload<T, E> {
+    type Value = T;
 
-            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                Ok(Payload(v.to_vec()))
-            }
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("extension payload bytes")
+    }
 
-            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(Payload(v))
-            }
+    fn visit_bytes<Err: de::Error>(self, bytes: &[u8]) -> Result<T, Err> {
+        (self.0)(bytes).map_err(de::Error::custom)
+    }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(byte) = seq.next_element::<u8>()? {
-                    out.push(byte);
-                }
-                Ok(Payload(out))
-            }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+        // Some formats expose bytes as a sequence. The largest extension is
+        // an interval: one count and nine (one-byte id, up to nine-byte int) pairs.
+        let mut bytes = [0; super::interval::MAX_PAYLOAD];
+        let mut len = 0;
+        while let Some(byte) = seq.next_element::<u8>()? {
+            *bytes.get_mut(len).ok_or_else(|| de::Error::invalid_length(len + 1, &self))? = byte;
+            len += 1;
         }
-
-        d.deserialize_byte_buf(BytesVisitor)
+        self.visit_bytes(&bytes[..len])
     }
 }

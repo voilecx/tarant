@@ -2,10 +2,10 @@
 //!
 //! These are the tests that prove the wire format is right: unit tests can
 //! only check that we encode what we *think* the protocol is. Point
-//! `TARANT_TEST_ADDR` at an instance whose user can create spaces — the
-//! `compose.yaml` at the repository root brings one up — and they run;
-//! without it they skip, so `cargo test` stays green on a machine with no
-//! server.
+//! `TARANT_TEST_ADDR` at an isolated, writable instance with MVCC and a
+//! user able to run Lua and DDL. Use one instance per concurrent test run:
+//! on 3.0 even unrelated DDL can abort transactions. Only opt into the
+//! leadership test with `TARANT_TEST_DISPOSABLE=1` on a disposable standalone.
 //!
 //! ```sh
 //! docker compose up --wait
@@ -17,7 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tarant::sql::Named;
 use tarant::{
-    Client, Datetime, Decimal, ErrorCode, Interval, Isolation, Iter, TxOptions, Update, Uuid, Value,
+    Client, ConnectOptions, Datetime, Decimal, Error, ErrorCode, Feature, Interval, Isolation,
+    Iter, RawTuple, TxOptions, Update, Uuid, Value,
 };
 use tokio::sync::RwLock;
 
@@ -35,30 +36,38 @@ async fn client() -> Option<Client> {
     Some(Client::connect(&url).await.expect("connect to TARANT_TEST_ADDR"))
 }
 
-/// Run `body` against a freshly created space, dropped afterwards.
-///
-/// Each test gets its own space name so they can run concurrently, which is
-/// what `cargo test` does by default.
-async fn with_space<F, Fut>(name: &str, body: F)
+/// Use a fresh SQL/Lua identifier even after a failed run or a PID reuse.
+async fn unique(client: &Client, label: &str) -> String {
+    let (id,): (String,) = client.eval("return require('uuid').str()", ()).await.expect("uuid");
+    format!("tarant_{label}_{}", id.replace('-', ""))
+}
+
+async fn with_space<F, Fut>(label: &str, body: F)
 where
-    F: FnOnce(Client, String) -> Fut,
-    Fut: Future<Output = ()>,
+    F: FnOnce(Client, String) -> Fut + Send,
+    Fut: Future<Output = ()> + Send + 'static,
 {
-    let Some(client) = client().await else {
-        eprintln!("skipping: TARANT_TEST_ADDR is not set");
-        return;
-    };
-    let space = format!("tarant_test_{name}");
-    ddl(&client, CREATE, &space).await.expect("create the test space");
-    {
+    with_fixture(label, CREATE, DROP, body).await;
+}
+
+async fn with_fixture<F, Fut>(label: &str, create: &str, cleanup: &str, body: F)
+where
+    F: FnOnce(Client, String) -> Fut + Send,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Some(client) = client().await else { return };
+    let space = unique(&client, label).await;
+    ddl(&client, create, &space).await.expect("create the test space");
+    // Join before propagating a test panic so the fixture still gets dropped.
+    let result = {
         let _schema_quiet = SCHEMA.read().await;
-        body(client.clone(), space.clone()).await;
-    }
-    ddl(&client, DROP, &space).await.expect("drop the test space");
+        tokio::spawn(body(client.clone(), space.clone())).await
+    };
+    ddl(&client, cleanup, &space).await.expect("drop the test space");
+    result.expect("space test");
 }
 
 const CREATE: &str = "local name = ...
-    if box.space[name] then box.space[name]:drop() end
     local s = box.schema.space.create(name)
     s:format({{name='id', type='unsigned'},
               {name='name', type='string'},
@@ -67,7 +76,7 @@ const CREATE: &str = "local name = ...
     s:create_index('age', {parts={'age'}, unique=false})
     return {}";
 
-const DROP: &str = "local name = ... if box.space[name] then box.space[name]:drop() end return {}";
+const DROP: &str = "local name = ... box.space[name]:drop() return {}";
 
 /// Keeps schema changes apart from running tests.
 ///
@@ -102,6 +111,8 @@ async fn crud_round_trips_a_typed_tuple() {
         users.insert(&ann).await.expect("insert");
         assert_eq!(users.get(1u64).await.expect("get"), Some(ann.clone()));
         assert_eq!(users.get(2u64).await.expect("get missing"), None);
+        assert!(matches!(users.get(()).await, Err(Error::InvalidInput(_))));
+        assert!(matches!(users.get(Vec::<u64>::new()).await, Err(Error::InvalidInput(_))));
 
         // A second insert of the same key is a typed, matchable rejection.
         let err = users.insert(&ann).await.expect_err("duplicate insert must fail");
@@ -121,6 +132,38 @@ async fn crud_round_trips_a_typed_tuple() {
 }
 
 #[tokio::test]
+async fn exact_lookup_rejects_even_a_unique_prefix() {
+    let create = "local name = ...
+        local s = box.schema.space.create(name)
+        s:create_index('primary', {parts={1,'unsigned',2,'unsigned'}})
+        return {}";
+    with_fixture("composite", create, DROP, |client, name| async move {
+        let rows = client.space::<(u64, u64)>(&name);
+        rows.insert(&(7, 9)).await.expect("insert");
+        assert_eq!(rows.select(7).await.expect("prefix select"), [(7, 9)]);
+        assert!(matches!(rows.get(7).await, Err(Error::InvalidInput(_))));
+        assert!(matches!(rows.get((8,)).await, Err(Error::InvalidInput(_))));
+        assert_eq!(rows.get((7, 9)).await.expect("complete key"), Some((7, 9)));
+        assert_eq!(rows.get((7, 8)).await.expect("absent full key"), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn raw_tuple_keeps_non_utf8_strings_as_strings() {
+    with_space("raw", |client, name| async move {
+        let rows = client.space::<User>(&name);
+        // [1, <MP_STR containing 0xff>, 30]: a serde Value round trip may
+        // change this to MP_BIN, which a string field would reject.
+        let tuple = RawTuple::from_bytes(&b"\x93\x01\xa1\xff\x1e"[..]).expect("raw tuple");
+        rows.replace_raw(&tuple).await.expect("write raw tuple");
+        let back = rows.get_raw(1).await.expect("read raw tuple").expect("row");
+        assert_eq!(back.as_bytes(), tuple.as_bytes());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn select_walks_a_secondary_index() {
     with_space("select", |client, space| async move {
         let users = client.space::<User>(&space);
@@ -132,16 +175,19 @@ async fn select_walks_a_secondary_index() {
             users.index("age").select(30u32).iterator(Iter::Ge).await.expect("select ge");
         assert_eq!(adults.iter().map(|u| u.age).collect::<Vec<_>>(), vec![30, 40, 50]);
 
-        let all: Vec<User> = users.select(()).iterator(Iter::All).await.expect("select all");
-        assert_eq!(all.len(), 4);
+        let all: Vec<User> = users.select(3).iterator(Iter::All).await.expect("ignore key");
+        assert_eq!(all.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        let too_large = u64::from(u32::MAX) + 1;
+        assert!(matches!(users.select(()).limit(too_large).await, Err(Error::InvalidInput(_))));
+        assert!(matches!(users.select(()).offset(too_large).await, Err(Error::InvalidInput(_))));
 
         let limited: Vec<User> =
             users.select(()).iterator(Iter::All).limit(2).await.expect("select limited");
-        assert_eq!(limited.len(), 2);
+        assert_eq!(limited, all[..2]);
 
         let skipped: Vec<User> =
             users.select(()).iterator(Iter::All).offset(3).await.expect("select offset");
-        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped, all[3..]);
     })
     .await;
 }
@@ -166,9 +212,12 @@ async fn pagination_walks_the_whole_space_by_cursor() {
             }
             let page = select.page().await.expect("page");
             if page.rows.is_empty() {
+                assert!(page.position.is_none());
                 break;
             }
+            assert!(page.rows.len() <= 3);
             seen.extend(page.rows.iter().map(|u| u.id));
+            assert!(seen.len() <= 10, "cursor repeated a page");
             cursor = page.position;
             if cursor.is_none() {
                 break;
@@ -220,7 +269,7 @@ async fn call_and_eval_carry_typed_arguments() {
 #[tokio::test]
 async fn unknown_space_is_a_typed_error() {
     let Some(client) = client().await else { return };
-    let missing = client.space::<User>("tarant_no_such_space");
+    let missing = client.space::<User>(unique(&client, "missing").await);
     let err = missing.get(1u64).await.expect_err("a missing space must fail");
     assert_eq!(err.as_server().map(tarant::ServerError::code), Some(ErrorCode::NO_SUCH_SPACE));
 }
@@ -233,8 +282,13 @@ async fn transactions_commit_and_roll_back() {
 
         // Rolled back: nothing must survive.
         let mut tx = client.stream();
+        let zero = TxOptions::new().timeout(Duration::ZERO);
+        assert!(matches!(tx.begin(zero).await, Err(Error::InvalidInput(_))));
         tx.begin(Isolation::ReadConfirmed).await.expect("begin");
-        let _: Vec<Value> = tx.eval(&insert, (99u64, "rolled-back", 1u32)).await.expect("insert");
+        assert!(matches!(tx.begin(Isolation::Default).await, Err(Error::InvalidInput(_))));
+        let row = User { id: 99, name: "rolled-back".into(), age: 1 };
+        tx.space::<User>(&space).insert(&row).await.expect("typed insert in transaction");
+        assert_eq!(tx.space::<User>(&space).get(99).await.expect("read own insert"), Some(row));
         tx.rollback().await.expect("rollback");
         assert_eq!(users.get(99u64).await.expect("get after rollback"), None);
 
@@ -247,16 +301,77 @@ async fn transactions_commit_and_roll_back() {
             users.get(100u64).await.expect("get after commit").map(|u| u.name),
             Some("committed".to_owned())
         );
+    })
+    .await;
+}
 
-        // Dropping mid-transaction fires a rollback for us.
-        {
+#[tokio::test]
+async fn dropping_managed_and_raw_transactions_fires_rollback() {
+    with_space("abandoned", |client, space| async move {
+        for managed in [true, false] {
             let mut tx = client.stream();
-            tx.begin(Isolation::Default).await.expect("begin");
-            let _: Vec<Value> =
-                tx.eval(&insert, (101u64, "abandoned", 3u32)).await.expect("insert");
+            if managed {
+                tx.begin(Isolation::Default).await.expect("begin");
+            } else {
+                tx.execute("START TRANSACTION", ()).await.expect("raw SQL begin");
+            }
+            // An ordinary read outside the transaction cannot distinguish
+            // rollback from a leaked transaction. Observe the trigger instead.
+            let (session,): (u64,) = tx
+                .eval(
+                    "local name = ...
+                 local storage = box.session.storage
+                 storage.rollback = require('fiber').channel(1)
+                 box.space[name]:insert{101, 'abandoned', 3}
+                 box.on_rollback(function() storage.rollback:put(true, 0) end)
+                 return box.session.id()",
+                    (&space,),
+                )
+                .await
+                .expect("install rollback witness");
+            drop(tx);
+            let (same_session, rolled_back): (u64, bool) = client
+                .eval("return box.session.id(), box.session.storage.rollback:get(5) == true", ())
+                .await
+                .expect("observe rollback without disconnecting");
+            assert_eq!(same_session, session);
+            assert!(rolled_back, "no rollback trigger, managed={managed}");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(users.get(101u64).await.expect("get after drop"), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sql_rollback_conflict_must_not_turn_following_writes_into_autocommit() {
+    with_space("conflict", |client, name| async move {
+        let mut tx = client.stream();
+        tx.begin(Isolation::Default).await.expect("begin");
+        let insert = format!("INSERT OR ROLLBACK INTO {name} VALUES (?, 'test', 1)");
+        tx.execute(&insert, 1).await.expect("first insert");
+        let _: Vec<Value> = tx
+            .eval(
+                "local storage = box.session.storage
+             box.on_rollback(function() storage.aborted = true end)
+             return {}",
+                (),
+            )
+            .await
+            .expect("install rollback witness");
+        let err = tx.execute(&insert, 1).await.expect_err("duplicate key");
+        assert_eq!(err.as_server().map(tarant::ServerError::code), Some(ErrorCode::TUPLE_FOUND));
+        let (aborted,): (bool,) = client
+            .eval("return box.session.storage.aborted == true", ())
+            .await
+            .expect("inspect server rollback");
+        assert!(aborted, "the SQL conflict must end the transaction before explicit cleanup");
+        assert!(matches!(tx.execute(&insert, 2).await, Err(Error::TransactionAborted)));
+        assert!(matches!(tx.commit().await, Err(Error::TransactionAborted)));
+        tx.rollback().await.expect("clean up possibly aborted stream");
+        let rows = client.space::<User>(&name);
+        assert_eq!(
+            rows.select(()).iterator(Iter::All).await.expect("read table"),
+            Vec::<User>::new()
+        );
     })
     .await;
 }
@@ -264,33 +379,34 @@ async fn transactions_commit_and_roll_back() {
 #[tokio::test]
 async fn watchers_receive_broadcasts() {
     let Some(client) = client().await else { return };
-    let key = "tarant.test.key";
+    let key = unique(&client, "watch").await;
+    assert_eq!(client.watch_once::<String>(&key).await.expect("missing key"), None);
+    let broadcast = "box.broadcast(...) return {}";
+    let _: Vec<Value> = client.eval(broadcast, (&key, "first")).await.expect("broadcast first");
+    assert_eq!(
+        client.watch_once::<String>(&key).await.expect("watch_once").as_deref(),
+        Some("first")
+    );
 
-    let _: Vec<tarant::Value> = client
-        .eval("box.broadcast('tarant.test.key', 'first') return {}", ())
-        .await
-        .expect("broadcast first");
-
-    let mut watcher = client.watch(key).await.expect("watch");
+    let mut watcher = client.watch(&key).await.expect("watch");
     assert_eq!(watcher.get::<String>().expect("first value"), "first");
 
-    let _: Vec<tarant::Value> = client
-        .eval("box.broadcast('tarant.test.key', 'second') return {}", ())
-        .await
-        .expect("broadcast second");
+    let _: Vec<Value> = client.eval(broadcast, (&key, "second")).await.expect("broadcast second");
 
     tokio::time::timeout(Duration::from_secs(5), watcher.changed())
         .await
         .expect("an update within 5s")
         .expect("watcher still live");
     assert_eq!(watcher.get::<String>().expect("second value"), "second");
+    drop(watcher);
+    let _: Vec<Value> = client.eval(broadcast, (&key,)).await.expect("clear broadcast");
 }
 
 #[tokio::test]
 async fn concurrent_requests_share_one_connection() {
     let Some(client) = client().await else { return };
-    // 64 requests in flight at once: if sync matching were wrong, replies
-    // would land on the wrong caller and the sums would not match.
+    // Exercise a fan-out of callers sharing one client. The scripted server
+    // tests separately force out-of-order responses.
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0i64..64 {
         let client = client.clone();
@@ -308,18 +424,22 @@ async fn concurrent_requests_share_one_connection() {
 
 #[tokio::test]
 async fn bad_credentials_fail_at_connect() {
-    let Some(url) = std::env::var("TARANT_TEST_ADDR").ok() else { return };
-    let wrong = url.replace(":tarant@", ":definitely-wrong@");
-    if wrong == url {
-        return; // the configured URL has no password to break
-    }
-    let err = Client::connect(&wrong).await.expect_err("wrong password must fail");
-    assert!(matches!(err, tarant::Error::Auth { .. }), "got {err:?}");
+    let Ok(url) = std::env::var("TARANT_TEST_ADDR") else { return };
+    let options = ConnectOptions::parse(&url).expect("parse test URL");
+    let Some(expected_user) = options.user_name().map(str::to_owned) else { return };
+    Client::connect(&url).await.expect("original credentials must work");
+    // Percent-decoding can only shorten a password. This is different even
+    // for a passwordless user, without re-parsing or exposing the secret.
+    let wrong = options.password("x".repeat(url.len() + 1));
+    let err = Client::with_options(wrong).await.expect_err("wrong password must fail");
+    let Error::Auth { user, .. } = err else {
+        panic!("expected authentication failure, got {err:?}");
+    };
+    assert_eq!(user, expected_user);
 }
 
 /// A space whose fields are the four extension types.
 const CREATE_TYPED: &str = "local name = ...
-    if box.space[name] then box.space[name]:drop() end
     local s = box.schema.space.create(name)
     s:format({{name='id', type='uuid'},
               {name='price', type='decimal'},
@@ -339,12 +459,7 @@ struct TypedRow {
 
 #[tokio::test]
 async fn extension_types_round_trip_through_a_space() {
-    let Some(client) = client().await else { return };
-    let space = "tarant_test_types".to_owned();
-    ddl(&client, CREATE_TYPED, &space).await.expect("create the typed space");
-    {
-        let _schema_quiet = SCHEMA.read().await;
-
+    with_fixture("types", CREATE_TYPED, DROP, |client, space| async move {
         let row = TypedRow {
             id: "f6423bdf-b49e-4913-b361-0740c9702e4b".parse().unwrap(),
             price: "19.99".parse().unwrap(),
@@ -397,15 +512,14 @@ async fn extension_types_round_trip_through_a_space() {
             .await
             .expect("sql over a formatted space");
         assert_eq!(via_sql.rows, vec![(row.id, row.price.clone())]);
-    }
-    ddl(&client, DROP, &space).await.expect("drop the typed space");
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn sql_statements_query_execute_and_prepare() {
     let Some(client) = client().await else { return };
-    let table = "TARANT_TEST_SQL";
-    sql_ddl(&client, &format!("DROP TABLE IF EXISTS {table}")).await.expect("drop");
+    let table = unique(&client, "sql").await;
     sql_ddl(
         &client,
         &format!(
@@ -414,75 +528,159 @@ async fn sql_statements_query_execute_and_prepare() {
     )
     .await
     .expect("create table");
-    {
+    let result = {
         let _schema_quiet = SCHEMA.read().await;
+        tokio::spawn(sql_round_trip(client.clone(), table.clone())).await
+    };
+    sql_ddl(&client, &format!("DROP TABLE {table}")).await.expect("drop table");
+    result.expect("SQL test");
+}
 
+async fn sql_round_trip(client: Client, table: String) {
+    let done = client
+        .execute(
+            &format!("INSERT INTO {table} (name, age) VALUES (?, ?), (?, ?)"),
+            ("ann", 30, "bob", 17),
+        )
+        .await
+        .expect("insert");
+    assert_eq!(done.row_count, 2);
+    assert_eq!(done.autoincrement_ids, vec![1, 2]);
+
+    let adults = client
+        .query::<(u64, String, i64)>(
+            &format!("SELECT id, name, age FROM SEQSCAN {table} WHERE age >= :min ORDER BY id"),
+            (Named("min", 18),),
+        )
+        .await
+        .expect("query");
+    assert_eq!(adults.rows, vec![(1, "ann".to_owned(), 30)]);
+    // 3.x folds unquoted identifiers to lower case, 2.x to upper.
+    let names: Vec<String> = adults.columns.iter().map(|c| c.name.to_lowercase()).collect();
+    assert_eq!(names, ["id", "name", "age"]);
+    assert_eq!(adults.columns[1].type_name, "string");
+
+    // Asking for rows from a statement that has none is a decode error, not a panic.
+    let err = client
+        .query::<Value>(&format!("DELETE FROM {table} WHERE id = 99"), ())
+        .await
+        .expect_err("no result set");
+    assert!(matches!(err, tarant::Error::Decode(_)), "got {err:?}");
+
+    let select = format!("SELECT name FROM {table} WHERE id = ?");
+    let by_id = client.prepare(&select).await.expect("prepare");
+    assert_eq!(by_id.parameter_count(), 1);
+    assert_eq!(by_id.columns()[0].name.to_lowercase(), "name");
+    let bob = by_id.query::<(String,)>(2u64).await.expect("prepared query");
+    assert_eq!(bob.rows, vec![("bob".to_owned(),)]);
+    let rename = client
+        .prepare(&format!("UPDATE {table} SET name = ? WHERE id = ?"))
+        .await
+        .expect("prepare");
+    assert_eq!(rename.execute(("anna", 1u64)).await.expect("prepared execute").row_count, 1);
+    assert_eq!(by_id.query::<(String,)>(1).await.expect("renamed").rows[0].0, "anna");
+
+    // SQL inside a stream transaction rolls back with it.
+    let mut tx = client.stream();
+    tx.begin(Isolation::Default).await.expect("begin");
+    tx.execute(&format!("INSERT INTO {table} (name, age) VALUES ('tmp', 1)"), ())
+        .await
+        .expect("tx insert");
+    let inside = tx
+        .query::<(u64,)>(&format!("SELECT COUNT(*) FROM SEQSCAN {table}"), ())
+        .await
+        .expect("tx count");
+    assert_eq!(inside.rows[0].0, 3);
+    assert_eq!(
+        tx.execute_prepared(&rename, ("robert", 2u64)).await.expect("tx rename").row_count,
+        1
+    );
+    let seen = tx.query_prepared::<(String,)>(&by_id, 2u64).await.expect("prepared in tx");
+    assert_eq!(seen.rows[0].0, "robert");
+    tx.rollback().await.expect("rollback");
+    assert_eq!(by_id.query::<(String,)>(2).await.expect("rolled back").rows[0].0, "bob");
+    rename.unprepare().await.expect("unprepare");
+    let after = client
+        .query::<(u64,)>(&format!("SELECT COUNT(*) FROM SEQSCAN {table}"), ())
+        .await
+        .expect("count");
+    assert_eq!(after.rows[0].0, 2);
+}
+
+#[tokio::test]
+async fn duplicate_prepares_share_a_registration_but_not_across_clients() {
+    let Some(first) = client().await else { return };
+    let other = client().await.expect("second connection");
+    let _schema_quiet = SCHEMA.read().await;
+    let sql = "SELECT 42 AS answer";
+    let statement = first.prepare(sql).await.expect("prepare");
+    let sibling = first.clone();
+    let duplicate = sibling.prepare(sql).await.expect("prepare twice");
+    let mut wrong = other.stream();
+    assert!(matches!(
+        wrong.query_prepared::<(u64,)>(&statement, ()).await,
+        Err(Error::WrongConnection)
+    ));
+    assert!(matches!(wrong.execute_prepared(&statement, ()).await, Err(Error::WrongConnection)));
+    let mut same = first.stream();
+    let rows =
+        same.query_prepared::<(u64,)>(&duplicate, ()).await.expect("clone shares connection");
+    assert_eq!(rows.rows, [(42,)]);
+    // No intervening EXECUTE: a lazy reprepare must not hide a premature release.
+    statement.unprepare().await.expect("release one handle");
+    duplicate.unprepare().await.expect("release the last handle");
+}
+
+#[tokio::test]
+async fn mixed_parameters_keep_absolute_positions() {
+    let Some(client) = client().await else { return };
+    let _schema_quiet = SCHEMA.read().await;
+    let sql = "SELECT ? AS a, :x AS b";
+    let values = (9, Named("x", 7));
+    let result = client.query::<(i64, i64)>(sql, values).await.expect("mixed text binds");
+    assert_eq!(result.rows, [(9, 7)]);
+    let statement = client.prepare(sql).await.expect("prepare mixed bindings");
+    assert_eq!(statement.query::<(i64, i64)>(values).await.expect("mixed binds").rows, [(9, 7)]);
+    let collision = statement.query::<Value>((Named("x", 7), 9)).await;
+    assert!(matches!(collision, Err(Error::InvalidInput(_))), "{collision:?}");
+    let reversed = client.prepare("SELECT :x AS a, ? AS b").await.expect("named first");
+    assert_eq!(
+        reversed.query::<(i64, i64)>((Named("x", 7), 9)).await.expect("bind").rows,
+        [(7, 9)]
+    );
+}
+
+#[tokio::test]
+async fn sql_reports_descending_ids_and_wildcard_spans() {
+    let create = "local name = ...
+        local s = box.schema.space.create(name)
+        s:format({{name='id', type='integer'}})
+        local seq = box.schema.sequence.create(name, {step=-1})
+        s:create_index('primary', {parts={'id'}, sequence=seq.id})
+        return {}";
+    let cleanup = "local name = ... box.space[name]:drop() box.sequence[name]:drop() return {}";
+    with_fixture("descending", create, cleanup, |client, name| async move {
         let done = client
-            .execute(
-                &format!("INSERT INTO {table} (name, age) VALUES (?, ?), (?, ?)"),
-                ("ann", 30, "bob", 17),
-            )
+            .execute(&format!("INSERT INTO {name} VALUES (NULL), (NULL)"), ())
             .await
             .expect("insert");
-        assert_eq!(done.row_count, 2);
-        assert_eq!(done.autoincrement_ids, vec![1, 2]);
-
-        let adults = client
-            .query::<(u64, String, i64)>(
-                &format!("SELECT id, name, age FROM SEQSCAN {table} WHERE age >= :min ORDER BY id"),
-                (Named("min", 18),),
-            )
+        assert_eq!(done.autoincrement_ids, [-1, -2]);
+        let sql = format!("SELECT * FROM {name} WHERE id = -2");
+        client
+            .execute("SET SESSION \"sql_full_metadata\" = false", ())
             .await
-            .expect("query");
-        assert_eq!(adults.rows, vec![(1, "ann".to_owned(), 30)]);
-        // 3.x folds unquoted identifiers to lower case, 2.x to upper.
-        let names: Vec<String> = adults.columns.iter().map(|c| c.name.to_lowercase()).collect();
-        assert_eq!(names, ["id", "name", "age"]);
-        assert_eq!(adults.columns[1].type_name, "string");
-
-        // Asking for rows from a statement that has none is a decode error, not a panic.
-        let err = client
-            .query::<Value>(&format!("DELETE FROM {table} WHERE id = 99"), ())
+            .expect("disable metadata");
+        let ordinary = client.query::<(i64,)>(&sql, ()).await.expect("short metadata");
+        assert_eq!(ordinary.rows, [(-2,)]);
+        assert_eq!(ordinary.columns[0].span, None);
+        client
+            .execute("SET SESSION \"sql_full_metadata\" = true", ())
             .await
-            .expect_err("no result set");
-        assert!(matches!(err, tarant::Error::Decode(_)), "got {err:?}");
-
-        let by_id = client
-            .prepare(&format!("SELECT name FROM {table} WHERE id = ?"))
-            .await
-            .expect("prepare");
-        assert_eq!(by_id.parameter_count(), 1);
-        assert_eq!(by_id.columns()[0].name.to_lowercase(), "name");
-        let bob = by_id.query::<(String,)>(2u64).await.expect("prepared query");
-        assert_eq!(bob.rows, vec![("bob".to_owned(),)]);
-        let rename = client
-            .prepare(&format!("UPDATE {table} SET name = ? WHERE id = ?"))
-            .await
-            .expect("prepare");
-        assert_eq!(rename.execute(("robert", 2u64)).await.expect("prepared execute").row_count, 1);
-        rename.unprepare().await.expect("unprepare");
-
-        // SQL inside a stream transaction rolls back with it.
-        let mut tx = client.stream();
-        tx.begin(Isolation::Default).await.expect("begin");
-        tx.execute(&format!("INSERT INTO {table} (name, age) VALUES ('tmp', 1)"), ())
-            .await
-            .expect("tx insert");
-        let inside = tx
-            .query::<(u64,)>(&format!("SELECT COUNT(*) FROM SEQSCAN {table}"), ())
-            .await
-            .expect("tx count");
-        assert_eq!(inside.rows[0].0, 3);
-        let seen = tx.query_prepared::<(String,)>(&by_id, 2u64).await.expect("prepared in tx");
-        assert_eq!(seen.rows[0].0, "robert");
-        tx.rollback().await.expect("rollback");
-        let after = client
-            .query::<(u64,)>(&format!("SELECT COUNT(*) FROM SEQSCAN {table}"), ())
-            .await
-            .expect("count");
-        assert_eq!(after.rows[0].0, 2);
-    }
-    sql_ddl(&client, &format!("DROP TABLE {table}")).await.expect("drop table");
+            .expect("enable metadata");
+        let full = client.query::<(i64,)>(&sql, ()).await.expect("full metadata");
+        assert_eq!(full.columns[0].span.as_deref(), Some("id"));
+    })
+    .await;
 }
 
 /// Schema changes through SQL take the same lock as [`ddl`].
@@ -491,30 +689,63 @@ async fn sql_ddl(client: &Client, sql: &str) -> tarant::Result<()> {
     client.execute(sql, ()).await.map(drop)
 }
 
+async fn synchronous_insert(client: &Client, space: &str) -> tarant::Result<()> {
+    let mut tx = client.stream();
+    tx.begin(TxOptions::new().synchronous()).await?;
+    tx.space::<User>(space).insert(&User { id: 1, name: "sync".into(), age: 1 }).await?;
+    tx.commit().await
+}
+
 #[tokio::test]
 async fn synchronous_transactions_commit_with_a_quorum_of_one() {
-    let Some(client) = client().await else { return };
-    if !client.server_info().supports(tarant::Feature::IsSync) {
-        eprintln!("skipping: the server has no IS_SYNC");
+    if std::env::var("TARANT_TEST_DISPOSABLE").as_deref() != Ok("1") {
         return;
     }
-    // `box.ctl.promote()` changes instance-wide limbo state, so no other
-    // transaction may run alongside it: take the schema lock exclusively.
+    let Some(client) = client().await else { return };
+    if !client.server_info().supports(Feature::IsSync) {
+        return;
+    }
     let _exclusive = SCHEMA.write().await;
-    let space = "tarant_test_sync".to_owned();
-    // Already holding the exclusive lock, so run the DDL directly rather than
-    // through `ddl`, which would try to take the same lock again and deadlock.
+    // Refuse an elected, replicated or already-owned instance. Recheck in
+    // the same server request that promotes, not just before the first write.
+    let unowned = "local promote = ...
+        local info = box.info.synchro
+        assert(box.cfg.election_mode == 'off' and not box.info.ro)
+        assert(box.space._cluster:len() == 1)
+        assert(info.quorum == 1 and info.queue.owner == 0)
+        assert(info.queue.len == 0 and not info.queue.busy)
+        for id in pairs(box.info.replication) do assert(id == box.info.id) end
+        if promote then box.ctl.promote() end
+        return box.info.synchro.queue.term";
+    let _: (u64,) = client.eval(unowned, false).await.expect("unclaimed standalone");
+    let space = unique(&client, "sync").await;
     let _: Vec<Value> = client.eval(CREATE, (&space,)).await.expect("create");
-    let _: Vec<Value> = client.eval("box.ctl.promote() return {}", ()).await.expect("promote");
-    let users = client.space::<User>(&space);
-    let insert = format!("box.space.{space}:insert{{...}} return {{}}");
-    let mut tx = client.stream();
-    tx.begin(TxOptions::new().synchronous()).await.expect("begin synchronous");
-    let _: Vec<Value> = tx.eval(&insert, (1u64, "sync", 1u32)).await.expect("insert");
-    tx.commit().await.expect("a single instance is its own quorum");
-    assert!(users.get(1u64).await.expect("get").is_some());
-    let _: Vec<Value> = client.eval("box.ctl.demote() return {}", ()).await.expect("demote");
+    // On an ordinary replicated space, omitting IS_SYNC would commit here.
+    let denied = synchronous_insert(&client, &space).await.expect_err("unclaimed queue");
+    assert_eq!(denied.as_server().map(tarant::ServerError::code), Some(ErrorCode(227)));
+    let (term,): (u64,) = client.eval(unowned, true).await.expect("promote");
+    // Defer assertions until after cleanup, including when BEGIN/DML/COMMIT failed.
+    let result = {
+        let client = client.clone();
+        let space = space.clone();
+        tokio::spawn(async move { synchronous_insert(&client, &space).await }).await
+    };
+    let demotion = client
+        .eval::<Vec<Value>>(
+            "local term = ...
+         local q = box.info.synchro.queue
+         assert(box.cfg.election_mode == 'off' and q.owner == box.info.id and q.term == term)
+         box.ctl.demote()
+         assert(box.info.synchro.queue.owner == 0)
+         return {}",
+            term,
+        )
+        .await;
+    let row = client.space::<User>(&space).get(1).await;
     let _: Vec<Value> = client.eval(DROP, (&space,)).await.expect("drop");
+    demotion.expect("demote only the term we claimed");
+    result.expect("promoted transaction task").expect("synchronous commit with quorum one");
+    assert_eq!(row.expect("get").expect("committed row").name, "sync");
 }
 
 #[tokio::test]
@@ -532,22 +763,52 @@ async fn pagination_resumes_after_a_tuple() {
     .await;
 }
 
+// One schema and one record batch from Tarantool 3.4's
+// test/box-luatest/gh_10508_iproto_insert_arrow_test.lua, plus the IPC end marker.
+const ARROW: &[u8] = b"\
+    \xff\xff\xff\xff\x70\x00\x00\x00\x04\x00\x00\x00\x9e\xff\xff\xff\
+    \x04\x00\x01\x00\x04\x00\x00\x00\xb6\xff\xff\xff\x0c\x00\x00\x00\
+    \x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\
+    \xda\xff\xff\xff\x14\x00\x00\x00\x02\x02\x00\x00\x04\x00\x00\x00\
+    \xf0\xff\xff\xff\x40\x00\x00\x00\x01\x00\x00\x00\x61\x00\x00\x00\
+    \x06\x00\x08\x00\x04\x00\x0c\x00\x10\x00\x04\x00\x08\x00\x09\x00\
+    \x0c\x00\x0c\x00\x0c\x00\x00\x00\x04\x00\x00\x00\x08\x00\x0a\x00\
+    \x0c\x00\x04\x00\x06\x00\x08\x00\xff\xff\xff\xff\x88\x00\x00\x00\
+    \x04\x00\x00\x00\x8a\xff\xff\xff\x04\x00\x03\x00\x10\x00\x00\x00\
+    \x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xac\xff\xff\xff\
+    \x01\x00\x00\x00\x00\x00\x00\x00\x34\x00\x00\x00\x08\x00\x00\x00\
+    \x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\
+    \x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x0a\x00\x14\x00\x04\x00\x0c\x00\x10\x00\x0c\x00\x14\x00\x04\x00\
+    \x06\x00\x08\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \xff\xff\xff\xff\x00\x00\x00\x00";
+
 #[tokio::test]
-async fn arrow_insert_is_understood_by_the_server() {
+async fn arrow_protocol_support_does_not_imply_memtx_ingestion() {
     with_space("arrow", |client, space| async move {
-        if !client.server_info().supports(tarant::Feature::InsertArrow) {
-            eprintln!("skipping: the server has no INSERT_ARROW");
+        let rows = client.space::<User>(&space);
+        if !client.server_info().supports(Feature::InsertArrow) {
+            assert!(matches!(rows.insert_arrow(ARROW).await, Err(Error::Unsupported(_))));
             return;
         }
-        // Not a valid IPC stream: the point is that the server parses the
-        // request as an Arrow insert and rejects the payload, not the packet.
-        let err = client
-            .space::<User>(&space)
-            .insert_arrow(b"definitely not an arrow stream")
-            .await
-            .expect_err("garbage is rejected");
-        let server = err.as_server().expect("a server-side rejection");
-        assert!(server.message.to_lowercase().contains("arrow"), "{server:?}");
+        assert!(matches!(
+            rows.insert_arrow(&[0xde, 0xad, 0xbe, 0xef]).await,
+            Err(Error::InvalidInput(_))
+        ));
+        // CE can reject Arrow before engine dispatch. A missing mandatory
+        // field (69) or malformed MessagePack (20) is not a capability error.
+        let err = rows.insert_arrow(ARROW).await.expect_err("memtx has no Arrow engine");
+        let server = err.as_server().expect("server rejection");
+        assert_eq!(server.code(), ErrorCode::UNSUPPORTED, "{server:?}");
+        assert!(
+            matches!(
+                server.message.as_str(),
+                "memtx does not support arrow format" | "CE version does not support arrow format"
+            ),
+            "{server:?}"
+        );
     })
     .await;
 }

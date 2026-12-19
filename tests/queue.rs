@@ -1,168 +1,196 @@
-//! Integration test: driving the `tarantool/queue` module over iproto.
+//! Integration tests against `tarantool/queue` 1.5 on a standalone RW instance.
 //!
-//! This proves tarant can act as a full queue *consumer* and *producer*
-//! against a real [`tarantool/queue`](https://github.com/tarantool/queue):
-//! every task operation a remote client performs is a stored-function
-//! call whose name embeds the tube — `queue.tube.<name>:take` and friends —
-//! sent as `IPROTO_FUNCTION_NAME` verbatim, exactly as `net.box` sends it.
+//! With `TARANT_TEST_ADDR` set, an unavailable module skips the tests unless
+//! `TARANT_TEST_QUEUE=1` requires it. The user needs Lua and DDL privileges.
+//! The module is available through `package.loaded.queue` after `require`,
+//! so no application global needs to be installed or replaced.
 //!
-//! It runs only when `TARANT_TEST_ADDR` points at an instance *and* that
-//! instance can `require('queue')`. If the rock is not installed the test
-//! skips cleanly, so CI without the module stays green.
-//!
-//! ```sh
-//! # inside the container: tt rocks install queue  (or copy the pure-Lua module)
-//! TARANT_TEST_ADDR=tarantool://tarant:tarant@127.0.0.1:3301 \
-//!   cargo test --all-features --test queue
-//! ```
-//!
-//! ## Two facts worth knowing
-//!
-//! * **`create_tube` needs `eval`, not `call`.** It returns the live tube
-//!   object, which contains userdata/functions the iproto encoder cannot
-//!   serialise (`unsupported Lua type 'userdata'`). Every *task* operation
-//!   returns a plain tuple and works over `call`; only the constructor is
-//!   `eval`-only. `on_task_change` is likewise `eval`-only — its argument is
-//!   a Lua function.
-//! * **A reconnect releases taken tasks.** The queue pins a taken task to the
-//!   `box.session.id` that took it and releases it in the `_on_consumer_
-//!   disconnect` trigger. tarant's reconnect opens a *new* session, so a task
-//!   taken before a drop is back in `ready` afterwards and its `ack` fails
-//!   with "Task was not taken". That is queue semantics, not a tarant bug.
+//! At the default session TTR, disconnecting the *last* connection to a
+//! queue session releases its tasks. Another connection sharing the UUID
+//! keeps the session alive, as can a positive session TTR after disconnect.
 
 use std::collections::BTreeMap;
 
 use tarant::{Client, Value};
+use tokio::sync::Mutex;
 
 /// A normalised queue task as it crosses the wire: `[id, state, data]`.
 type Task = (u64, String, String);
 
-/// The tube these tests operate on. Alphanumeric, <= 32 chars, as the
-/// module requires.
-const TUBE: &str = "tarantqueuetest";
+// Loading the module and creating tubes both perform DDL. In particular,
+// the two test runtimes must not race to initialise queue's system spaces.
+static QUEUE: Mutex<()> = Mutex::const_new(());
 
-/// Connect, or return `None` when no server is configured.
-async fn client() -> Option<Client> {
-    let url = std::env::var("TARANT_TEST_ADDR").ok()?;
-    Some(Client::connect(&url).await.expect("connect to TARANT_TEST_ADDR"))
+async fn connect() -> Client {
+    let url = std::env::var("TARANT_TEST_ADDR").expect("TARANT_TEST_ADDR is required");
+    Client::connect(&url).await.expect("connect to TARANT_TEST_ADDR")
 }
 
-/// Load the queue module into a global `queue`, returning `false` (so the
-/// caller skips) when the rock is not installed.
-async fn load_queue(client: &Client) -> bool {
-    // `require` raises if the module is missing; catch it so a bare instance
-    // skips instead of failing. On success we expose the usual `queue` global.
-    let script = "local ok, mod = pcall(require, 'queue')
-        if ok then queue = mod end
-        return ok";
-    let (ok,): (bool,) = client.eval(script, ()).await.expect("eval require('queue')");
-    ok
+struct Tube {
+    name: String,
 }
 
-/// A `MessagePack` map argument, e.g. `{ttl = 60}` — one call argument that is
-/// a table, which is what the queue's option bags are.
-fn opts(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| ((*k).into(), v.clone())).collect())
-}
+impl Tube {
+    async fn create() -> Option<(Client, Self)> {
+        let required = std::env::var("TARANT_TEST_QUEUE").as_deref() == Ok("1");
+        if !required && std::env::var_os("TARANT_TEST_ADDR").is_none() {
+            return None;
+        }
+        let client = connect().await;
+        let (loaded, reason): (bool, String) = client
+            .eval(
+                "local ok, mod = pcall(require, 'queue')
+                 return ok, ok and '' or tostring(mod)",
+                (),
+            )
+            .await
+            .expect("require queue");
+        if !loaded {
+            assert!(!required, "require('queue') failed: {reason}");
+            eprintln!("skipping: require('queue') failed: {reason}");
+            return None;
+        }
+        let (state,): (String,) =
+            client.call("package.loaded.queue.state", ()).await.expect("state");
+        assert_eq!(state, "RUNNING", "queue must be running on a RW instance");
 
-/// `tube:put(data, opts)` — returns the created task.
-async fn put(client: &Client, data: &str, options: Value) -> Task {
-    let (task,): (Task,) =
-        client.call(&format!("queue.tube.{TUBE}:put"), (data, options)).await.expect("put");
-    task
-}
+        // create_tube returns a live Lua object, not a serialisable value.
+        // Use an alphanumeric Lua identifier of at most 32 characters. Never
+        // recreate an old tube, even one whose backing space has vanished.
+        let (name,): (String,) = client
+            .eval(
+                "local q = require('queue')
+                 local name = 'q' .. require('uuid').str():gsub('-', ''):sub(1, 31)
+                 assert(not box.space[name] and not box.space._queue:get(name))
+                 assert(q.create_tube(name, 'fifottl', {temporary = true}))
+                 return name",
+                (),
+            )
+            .await
+            .expect("create unique tube");
+        Some((client, Self { name }))
+    }
 
-/// `tube:take(timeout)` — a task, or `None` when nothing is ready in time.
-///
-/// An empty take returns nil, which arrives as an empty `IPROTO_DATA`; a hit
-/// arrives as `[[id, state, data]]`. Decoding into `Vec<Option<Task>>`
-/// swallows both an empty array and a `[null]`, so either shape yields `None`.
-async fn take(client: &Client, timeout: f64) -> Option<Task> {
-    let tasks: Vec<Option<Task>> =
-        client.call(&format!("queue.tube.{TUBE}:take"), (timeout,)).await.expect("take");
-    tasks.into_iter().flatten().next()
-}
+    fn method(&self, op: &str) -> String {
+        format!("package.loaded.queue.tube.{}:{op}", self.name)
+    }
 
-/// A one-argument `tube:<op>(task_id)` that returns the affected task.
-async fn task_op(client: &Client, op: &str, id: u64) -> Task {
-    let (task,): (Task,) = client.call(&format!("queue.tube.{TUBE}:{op}"), (id,)).await.expect(op);
-    task
+    async fn put(&self, client: &Client, data: &str, options: Value) -> Task {
+        let (task,): (Task,) =
+            client.call(&self.method("put"), (data, options)).await.expect("put");
+        task
+    }
+
+    async fn take(&self, client: &Client) -> Task {
+        let (task,): (Task,) =
+            client.call(&self.method("take"), (0,)).await.expect("take ready task");
+        task
+    }
+
+    async fn task_op(&self, client: &Client, op: &str, id: u64) -> Task {
+        let (task,): (Task,) = client.call(&self.method(op), (id,)).await.expect(op);
+        assert_eq!(task.0, id, "{op} returned the wrong task");
+        task
+    }
+
+    async fn remove(&self, client: &Client) {
+        let _: Vec<Value> = client.call(&self.method("drop"), ()).await.expect("drop tube");
+    }
 }
 
 #[tokio::test]
 async fn fifottl_lifecycle() {
-    let Some(client) = client().await else {
-        eprintln!("skipping: TARANT_TEST_ADDR is not set");
-        return;
-    };
-    if !load_queue(&client).await {
-        eprintln!("skipping: this instance cannot require('queue')");
-        return;
-    }
+    let _exclusive = QUEUE.lock().await;
+    let Some((client, tube)) = Tube::create().await else { return };
 
-    // Start from a clean slate, then create the tube. `create_tube` returns a
-    // live object with userdata, so it must go through `eval`, not `call`.
-    let reset = "local name = ...
-        if queue.tube[name] ~= nil then queue.tube[name]:drop() end
-        return true";
-    let (_dropped,): (bool,) = client.eval(reset, (TUBE,)).await.expect("reset tube");
-    let create = "local name = ...
-        queue.create_tube(name, 'fifottl', {temporary = true, if_not_exists = true})
-        return true";
-    let (_created,): (bool,) = client.eval(create, (TUBE,)).await.expect("create_tube");
+    let options = Value::Map(vec![("ttl".into(), 60.into()), ("pri".into(), 1.into())]);
+    let (id, state, data) = tube.put(&client, "hello", options).await;
+    assert_eq!(state, "r", "a freshly put task is ready");
+    assert_eq!(data, "hello");
+    assert_eq!(tube.take(&client).await, (id, "t".into(), data));
+    assert_eq!(tube.task_op(&client, "ack", id).await.1, "-");
 
-    // The queue is serving requests.
-    let (state,): (String,) = client.call("queue.state", ()).await.expect("queue.state");
-    assert_eq!(state, "RUNNING", "queue should be RUNNING on a rw instance");
+    let (id, ..) = tube.put(&client, "release-me", Value::Map(vec![])).await;
+    assert_eq!(tube.take(&client).await.0, id);
+    assert_eq!(tube.task_op(&client, "release", id).await.1, "r");
+    assert_eq!(tube.take(&client).await, (id, "t".into(), "release-me".into()));
+    tube.task_op(&client, "ack", id).await;
 
-    // put with a map of options, then take it and inspect [id, state, data].
-    let (put_id, put_state, put_data) =
-        put(&client, "hello", opts(&[("ttl", Value::from(60)), ("pri", Value::from(1))])).await;
-    assert_eq!(put_state, "r", "a freshly put task is ready");
-    assert_eq!(put_data, "hello");
-
-    let (take_id, take_state, take_data) = take(&client, 1.0).await.expect("take a ready task");
-    assert_eq!(take_id, put_id, "take returns the task we put");
-    assert_eq!(take_state, "t", "a taken task is in the 'taken' state");
-    assert_eq!(take_data, "hello");
-
-    // ack the taken task: it moves to the acknowledged '-' state.
-    let (_, ack_state, _) = task_op(&client, "ack", take_id).await;
-    assert_eq!(ack_state, "-", "ack moves the task to the done state");
-
-    // put + take + release: the task returns to ready and can be taken again.
-    let (rel_put_id, ..) = put(&client, "release-me", opts(&[])).await;
-    let (rel_take_id, ..) = take(&client, 1.0).await.expect("take before release");
-    assert_eq!(rel_take_id, rel_put_id);
-    let (_, rel_state, _) = task_op(&client, "release", rel_take_id).await;
-    assert_eq!(rel_state, "r", "release puts the task back to ready");
-    let (again_id, again_state, _) = take(&client, 1.0).await.expect("re-take a released task");
-    assert_eq!(again_id, rel_put_id, "a released task can be taken again");
-    assert_eq!(again_state, "t");
-    task_op(&client, "ack", again_id).await; // tidy up so it is not left taken
-
-    // put + take + bury + kick: a buried task is dug back out by kick.
-    let (bury_put_id, ..) = put(&client, "bury-me", opts(&[])).await;
-    let (bury_take_id, ..) = take(&client, 1.0).await.expect("take before bury");
-    assert_eq!(bury_take_id, bury_put_id);
-    let (_, bury_state, _) = task_op(&client, "bury", bury_take_id).await;
-    assert_eq!(bury_state, "!", "bury moves the task to the buried state");
-    let (kicked,): (u64,) =
-        client.call(&format!("queue.tube.{TUBE}:kick"), (10u64,)).await.expect("kick");
+    let (id, ..) = tube.put(&client, "bury-me", Value::Map(vec![])).await;
+    assert_eq!(tube.take(&client).await.0, id);
+    assert_eq!(tube.task_op(&client, "bury", id).await.1, "!");
+    let (kicked,): (u64,) = client.call(&tube.method("kick"), (10u64,)).await.expect("kick");
     assert_eq!(kicked, 1, "kick digs out the one buried task");
+    assert_eq!(tube.take(&client).await.0, id);
+    tube.task_op(&client, "ack", id).await;
 
-    // delete removes a task outright, whatever its state.
-    let (del_id, ..) = put(&client, "delete-me", opts(&[])).await;
-    let (deleted_id, ..) = task_op(&client, "delete", del_id).await;
-    assert_eq!(deleted_id, del_id, "delete returns the removed task");
+    let (id, ..) = tube.put(&client, "delete-me", Value::Map(vec![])).await;
+    tube.task_op(&client, "delete", id).await;
+    let empty: Vec<Option<Task>> =
+        client.call(&tube.method("take"), (0,)).await.expect("empty take");
+    assert!(empty.is_empty() || empty == [None]);
 
-    // statistics returns a map keyed by 'tasks' and 'calls'.
-    let (tube_stats,): (BTreeMap<String, Value>,) =
-        client.call("queue.statistics", (TUBE,)).await.expect("statistics");
-    assert!(tube_stats.contains_key("tasks"), "statistics reports task counts");
-    assert!(tube_stats.contains_key("calls"), "statistics reports call counts");
+    let (statistics,): (BTreeMap<String, Value>,) =
+        client.call("package.loaded.queue.statistics", (&tube.name,)).await.expect("statistics");
+    assert!(statistics.contains_key("tasks"), "statistics reports task counts");
+    assert!(statistics.contains_key("calls"), "statistics reports call counts");
+    tube.remove(&client).await;
+}
 
-    // drop the tube: a plain call, returning nothing.
-    let _dropped: Vec<Value> =
-        client.call(&format!("queue.tube.{TUBE}:drop"), ()).await.expect("drop");
+async fn identify(client: &Client, uuid: &Value) {
+    // MP_BIN decodes to varbinary on 3.x. queue.identify calls uuid.frombin,
+    // which accepts a Lua byte string, not varbinary or a printable UUID.
+    let (joined,): (bool,) = client
+        .eval(
+            "local uuid = tostring(...)
+             return require('queue').identify(uuid) == uuid",
+            (uuid,),
+        )
+        .await
+        .expect("join queue session");
+    assert!(joined);
+}
+
+#[tokio::test]
+async fn reconnect_can_resume_a_shared_queue_session() {
+    let _exclusive = QUEUE.lock().await;
+    let Some((consumer, tube)) = Tube::create().await else { return };
+    let (connection, uuid): (u64, Value) = consumer
+        .eval(
+            "local id = require('queue').identify()
+             return box.session.id(), require('varbinary').new(id)",
+            (),
+        )
+        .await
+        .expect("save queue UUID as bytes");
+    assert!(matches!(&uuid, Value::Binary(bytes) if bytes.len() == 16));
+    let (id, ..) = tube.put(&consumer, "resume-me", Value::Map(vec![])).await;
+    assert_eq!(tube.take(&consumer).await.0, id);
+
+    // Keep the logical session alive without changing instance-wide queue.cfg.
+    let keeper = connect().await;
+    identify(&keeper, &uuid).await;
+    consumer.close().await;
+    let (closed,): (bool,) = keeper
+        .eval(
+            "local id = ...
+             local fiber = require('fiber')
+             local deadline = fiber.clock() + 5
+             while box.session.exists(id) and fiber.clock() < deadline do fiber.sleep(0.01) end
+             return not box.session.exists(id)",
+            connection,
+        )
+        .await
+        .expect("wait for physical disconnect");
+    assert!(closed, "the original consumer is still connected");
+
+    let reconnected = connect().await;
+    let err = reconnected
+        .call::<(Task,)>(&tube.method("ack"), (id,))
+        .await
+        .expect_err("unrelated session");
+    assert!(err.as_server().expect("queue rejection").message.contains("Task was not taken"));
+    identify(&reconnected, &uuid).await;
+    assert_eq!(tube.task_op(&reconnected, "ack", id).await.1, "-");
+    tube.remove(&reconnected).await;
 }

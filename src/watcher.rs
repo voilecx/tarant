@@ -6,15 +6,11 @@
 //! survives reconnects — the connection task re-subscribes for you, so a
 //! dropped link is a gap in delivery, never a lost subscription.
 
-use bytes::Bytes;
+use std::sync::Arc;
+
 use serde::de::DeserializeOwned;
-use tokio::sync::watch;
-use tokio::time::timeout;
 
-use crate::connection::Handle;
-
-/// `MessagePack` `nil`: what a key broadcast with no value decodes from.
-const NIL: [u8; 1] = [0xc0];
+use crate::connection::{Handle, Subscription};
 use crate::error::{Error, Result};
 
 /// A live subscription to a broadcast key.
@@ -36,28 +32,16 @@ use crate::error::{Error, Result};
 /// Dropping the watcher unsubscribes; when the last watcher for a key goes,
 /// the client tells the server to stop sending.
 pub struct Watcher {
-    handle: Handle,
-    id: u64,
-    key: String,
-    receiver: watch::Receiver<Option<Bytes>>,
+    subscription: Subscription,
+    key: Arc<str>,
+    _handle: Handle,
 }
 
 impl Watcher {
     pub(crate) async fn subscribe(handle: Handle, key: String) -> Result<Self> {
-        let (id, mut receiver) = handle.watch(key.clone()).await?;
-        // The first notification arrives right after registration; wait for
-        // it so `get` has a value to return without blocking — but no longer
-        // than the configured request timeout.
-        if receiver.borrow().is_none() {
-            match handle.request_timeout() {
-                Some(limit) => {
-                    timeout(limit, receiver.changed()).await.map_err(|_| Error::Timeout(limit))?
-                }
-                None => receiver.changed().await,
-            }
-            .map_err(|_| Error::Closed)?;
-        }
-        Ok(Self { handle, id, key, receiver })
+        let key: Arc<str> = key.into();
+        let subscription = handle.watch(Arc::clone(&key)).await?;
+        Ok(Self { subscription, key, _handle: handle })
     }
 
     /// The current value, decoded as `R`.
@@ -69,9 +53,9 @@ impl Watcher {
         // Clone out (a `Bytes` clone is a refcount bump) and release the
         // watch lock before decoding: deserialising is the caller's work and
         // must not block the connection task from publishing the next event.
-        let latest = self.receiver.borrow().clone();
-        let bytes = latest.as_deref().unwrap_or(&NIL);
-        rmp_serde::from_slice(bytes).map_err(Error::decode)
+        let bytes =
+            self.subscription.receiver.borrow().as_ref().ok_or(Error::Closed)?.bytes.clone();
+        rmp_serde::from_slice(&bytes).map_err(Error::decode)
     }
 
     /// Wait until the value changes from the one last observed.
@@ -80,18 +64,12 @@ impl Watcher {
     /// client shut down. Mirrors [`tokio::sync::watch::Receiver::changed`]:
     /// call [`get`](Self::get) afterwards to read it.
     pub async fn changed(&mut self) -> Result<()> {
-        self.receiver.changed().await.map_err(|_| Error::Closed)
+        self.subscription.receiver.changed().await.map_err(|_| Error::Closed)
     }
 
     /// The key this watches.
     pub fn key(&self) -> &str {
         &self.key
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.handle.unwatch(self.id, std::mem::take(&mut self.key));
     }
 }
 

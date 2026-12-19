@@ -84,8 +84,12 @@ impl Decoder for Codec {
                 self.max_packet
             )));
         }
-        if src.len() < prefix + len {
-            src.reserve((prefix + len - src.len()).min(RESERVE_CHUNK));
+        let total = prefix
+            .checked_add(len)
+            .filter(|&n| isize::try_from(n).is_ok())
+            .ok_or_else(|| Error::protocol("packet length overflow"))?;
+        if src.len() < total {
+            src.reserve((total - src.len()).min(RESERVE_CHUNK));
             return Ok(None);
         }
         src.advance(prefix);
@@ -118,6 +122,64 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    /// Recover required capabilities from a frame produced by this builder.
+    /// All client DML addresses spaces by name. SELECT puts KEY last so we
+    /// can stop before either a pagination tuple or the search key itself.
+    pub(crate) fn requirements(packet: &[u8]) -> Result<u64> {
+        use crate::iproto::{Feature, request};
+        let bit = |feature: Feature| 1_u64 << feature.code();
+        let packet = packet.get(5..).ok_or_else(|| Error::protocol("missing request prefix"))?;
+        let mut header = MapCursor::new(packet)?;
+        let mut ty = None;
+        let mut mask = 0;
+        while let Some((k, _, value)) = header.next()? {
+            if k == u64::from(key::REQUEST_TYPE) {
+                ty = Some(read_uint(value)?);
+            } else if k == u64::from(key::STREAM_ID) {
+                mask |= bit(Feature::Streams);
+            }
+        }
+        let ty = ty.ok_or_else(|| Error::protocol("missing request type"))?;
+        match ty {
+            request::SELECT
+            | request::INSERT
+            | request::REPLACE
+            | request::UPDATE
+            | request::DELETE
+            | request::UPSERT
+            | request::INSERT_ARROW => mask |= bit(Feature::SpaceAndIndexNames),
+            request::BEGIN | request::COMMIT | request::ROLLBACK => {
+                mask |= bit(Feature::Transactions);
+            }
+            request::WATCH_ONCE => mask |= bit(Feature::WatchOnce),
+            request::WATCH | request::UNWATCH => mask |= bit(Feature::Watchers),
+            _ => {}
+        }
+        if ty == request::INSERT_ARROW {
+            mask |= bit(Feature::InsertArrow);
+        }
+        if matches!(ty, request::SELECT | request::BEGIN | request::COMMIT) {
+            let mut body = MapCursor::new(&packet[header.end()..])?;
+            while let Some(k) = body.peek_key()? {
+                match u8::try_from(k).ok() {
+                    Some(key::KEY) => break,
+                    Some(key::AFTER_POSITION | key::AFTER_TUPLE | key::FETCH_POSITION) => {
+                        mask |= bit(Feature::Pagination);
+                        break;
+                    }
+                    Some(key::IS_SYNC) => {
+                        mask |= bit(Feature::IsSync);
+                        break;
+                    }
+                    _ => {
+                        body.next()?;
+                    }
+                }
+            }
+        }
+        Ok(mask)
+    }
+
     /// Begin a request of type `ty`, optionally inside a stream.
     pub(crate) fn new(ty: u64, sync: u64, stream_id: Option<u64>) -> Self {
         let mut buf = Vec::with_capacity(96);
@@ -193,10 +255,37 @@ impl Request {
 
     /// Write a tuple-, key- or argument-shaped value straight into the body,
     /// with no intermediate buffer.
-    pub(crate) fn array<T: ArrayLike + ?Sized>(mut self, k: u8, value: &T) -> Result<Self> {
+    pub(crate) fn array<T: ArrayLike + ?Sized>(self, k: u8, value: &T) -> Result<Self> {
+        self.array_checked(k, value, |_| Ok(()))
+    }
+
+    /// Validate the exact bytes encoded for a field, without a temporary buffer.
+    pub(crate) fn array_checked<T: ArrayLike + ?Sized>(
+        mut self,
+        k: u8,
+        value: &T,
+        check: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
         self.key(k);
+        let start = self.buf.len();
         value.encode(&mut self.buf)?;
+        check(&self.buf[start..])?;
         Ok(self)
+    }
+
+    /// Encode a key in place and read back just its array header.
+    pub(crate) fn counted_array<T: ArrayLike + ?Sized>(
+        self,
+        k: u8,
+        value: &T,
+    ) -> Result<(Self, u32)> {
+        let mut count = 0;
+        let request = self.array_checked(k, value, |mut bytes| {
+            count =
+                rmp::decode::read_array_len(&mut bytes).map_err(|_| Error::encode(NotAnArray))?;
+            Ok(())
+        })?;
+        Ok((request, count))
     }
 
     /// Write an already-encoded `MessagePack` value verbatim.
@@ -207,25 +296,31 @@ impl Request {
     }
 
     /// Write an array made of pre-encoded elements.
-    pub(crate) fn raw_array(mut self, k: u8, elements: &[Vec<u8>]) -> Self {
+    pub(crate) fn raw_array(mut self, k: u8, (len, elements): (u32, Vec<u8>)) -> Self {
         self.key(k);
-        let len = u32::try_from(elements.len()).expect("an array of < 4 billion elements");
         rmp::encode::write_array_len(&mut self.buf, len).expect("vec write");
-        for element in elements {
-            self.buf.extend_from_slice(element);
-        }
+        self.buf.extend_from_slice(&elements);
         self
     }
 
     /// Seal the packet: patch the body-map marker and the length prefix.
     pub(crate) fn finish(mut self) -> Result<Bytes> {
-        debug_assert!(self.entries <= 15);
-        self.buf[self.body_marker] = 0x80 | u8::try_from(self.entries).unwrap_or(0x0f);
-        let len = u32::try_from(self.buf.len() - 5)
-            .map_err(|_| Error::protocol("request exceeds the 4 GiB packet limit"))?;
+        let entries = u8::try_from(self.entries)
+            .ok()
+            .filter(|&n| n <= 15)
+            .ok_or_else(|| Error::protocol("too many request body fields"))?;
+        self.buf[self.body_marker] = 0x80 | entries;
+        let len = request_len(self.buf.len() - 5)?;
         self.buf[1..5].copy_from_slice(&len.to_be_bytes());
         Ok(Bytes::from(self.buf))
     }
+}
+
+fn request_len(size: usize) -> Result<u32> {
+    u32::try_from(size)
+        .ok()
+        .filter(|_| size <= DEFAULT_MAX_PACKET)
+        .ok_or_else(|| Error::protocol("request exceeds the 2 GiB packet limit"))
 }
 
 fn put_uint(buf: &mut Vec<u8>, k: u8, v: u64) {
@@ -289,12 +384,16 @@ impl Response {
     fn parse(packet: &Bytes) -> Result<Self> {
         let mut header = MapCursor::new(packet)?;
         let mut request_type = None;
-        let mut sync = 0;
+        let mut sync = None;
         let mut schema_version = None;
         while let Some((k, _, v)) = header.next()? {
             match u8::try_from(k).unwrap_or(u8::MAX) {
+                key::REQUEST_TYPE if request_type.is_some() => {
+                    return Err(Error::protocol("duplicate request type"));
+                }
                 key::REQUEST_TYPE => request_type = Some(read_uint(v)?),
-                key::SYNC => sync = read_uint(v)?,
+                key::SYNC if sync.is_some() => return Err(Error::protocol("duplicate sync")),
+                key::SYNC => sync = Some(read_uint(v)?),
                 key::SCHEMA_VERSION => schema_version = Some(read_uint(v)?),
                 _ => {}
             }
@@ -307,10 +406,15 @@ impl Response {
             response::OK => Kind::Ok,
             response::CHUNK => Kind::Chunk,
             response::EVENT => Kind::Event,
-            t if t & response::ERROR_FLAG != 0 => Kind::Error,
+            t if t & response::ERROR_FLAG != 0 && u16::try_from(t).is_ok() => Kind::Error,
             other => return Err(Error::protocol(format!("unknown response type {other:#x}"))),
         };
 
+        let sync = match sync {
+            Some(sync) => sync,
+            None if kind == Kind::Event => 0,
+            None => return Err(Error::protocol("response header has no sync")),
+        };
         let mut this = Self {
             kind,
             sync,
@@ -328,20 +432,33 @@ impl Response {
             stmt_id: None,
         };
 
-        if this.body.is_empty() {
-            return Ok(this);
-        }
-        let mut body = MapCursor::new(&this.body)?;
+        this.parse_body(request_type)?;
+        Ok(this)
+    }
+
+    fn parse_body(&mut self, request_type: u64) -> Result<()> {
+        let this = self;
+        let kind = this.kind;
+        let bytes = if this.body.is_empty() { &[0x80][..] } else { &this.body[..] };
+        let mut body = MapCursor::new(bytes)?;
         let mut error_24 = None;
         let mut error_ext = None;
-        while let Some((k, start, v)) = body.next()? {
+        let defer = (kind == Kind::Ok).then_some(key::DATA);
+        while let Some((k, start, v)) = body.next_entry(defer)? {
             let range = (start, start + v.len());
             match u8::try_from(k).unwrap_or(u8::MAX) {
+                key::DATA if this.data.is_some() => return Err(Error::protocol("duplicate DATA")),
                 key::DATA => this.data = Some(range),
                 key::POSITION => this.position = Some(read_str(v)?.to_owned()),
-                key::ERROR_24 => error_24 = Some(read_str_lossy(v)?.into_owned()),
-                key::ERROR => error_ext = Some(v.to_vec()),
-                key::EVENT_KEY => this.event_key = Some(read_str_lossy(v)?.into_owned()),
+                key::ERROR_24 => error_24 = Some(v),
+                key::ERROR => error_ext = Some(v),
+                key::EVENT_KEY if this.event_key.is_some() => {
+                    return Err(Error::protocol("duplicate event key"));
+                }
+                key::EVENT_KEY => this.event_key = Some(read_str(v)?.to_owned()),
+                key::EVENT_DATA if this.event_data.is_some() => {
+                    return Err(Error::protocol("duplicate event data"));
+                }
                 key::EVENT_DATA => this.event_data = Some(range),
                 key::METADATA => this.metadata = Some(range),
                 key::BIND_METADATA => this.bind_metadata = Some(range),
@@ -352,28 +469,75 @@ impl Response {
             }
         }
 
+        if body.end() != bytes.len() {
+            return Err(Error::protocol("trailing bytes after response body"));
+        }
+        if kind == Kind::Chunk && this.data.is_none() {
+            return Err(Error::protocol("chunk without DATA"));
+        }
+        if kind == Kind::Event && this.event_key.is_none() {
+            return Err(Error::protocol("event without key"));
+        }
         if kind == Kind::Error {
-            let code = u32::try_from(request_type & !response::ERROR_FLAG).unwrap_or(0);
+            let code =
+                u32::try_from(request_type & !response::ERROR_FLAG).expect("16-bit response type");
+            let fallback = || {
+                ServerError::from_message(
+                    code,
+                    error_24.and_then(|v| read_str_lossy(v).ok()).map_or_else(
+                        || String::from("unknown server error"),
+                        std::borrow::Cow::into_owned,
+                    ),
+                )
+            };
             this.error = Some(Box::new(match error_ext {
                 // A malformed IPROTO_ERROR must not take the packet down
                 // with it; the 0x31 string carries the same message.
-                Some(bytes) => match decode_error_map(&bytes, code) {
+                Some(bytes) => match decode_error_map(bytes, code) {
                     Ok(err) => err,
                     Err(err) => {
                         debug!(error = %err, "malformed MP_ERROR; using IPROTO_ERROR_24");
-                        ServerError::from_message(code, error_24.unwrap_or_default())
+                        fallback()
                     }
                 },
-                None => ServerError::from_message(code, error_24.unwrap_or_default()),
+                None => fallback(),
             }));
         }
-        Ok(this)
+        Ok(())
     }
 
     /// The `IPROTO_DATA` payload, decoded as `T`.
     pub(crate) fn data<T: DeserializeOwned>(&self) -> Result<T> {
-        let bytes = self.data_bytes();
-        rmp_serde::from_slice(bytes).map_err(Error::decode)
+        let mut decoder = rmp_serde::Deserializer::new(self.data_bytes());
+        let result = T::deserialize(&mut decoder).map_err(Error::decode)?;
+        if !decoder.get_ref().is_empty() {
+            return Err(Error::protocol("trailing bytes after DATA"));
+        }
+        Ok(result)
+    }
+
+    /// Split DATA without re-encoding tuple fields or dropping their array markers.
+    pub(crate) fn into_raw_rows(self) -> Result<Vec<Bytes>> {
+        let (start, end) = self.data.ok_or_else(|| Error::protocol("missing DATA"))?;
+        let mut tail = self.body;
+        tail.truncate(end);
+        tail.advance(start);
+        let mut cursor = &tail[..];
+        let count = rmp::decode::read_array_len(&mut cursor)
+            .map_err(|_| Error::protocol("expected DATA array"))?;
+        tail.advance(tail.len() - cursor.len());
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            if !is_array_marker(tail.first().copied()) {
+                return Err(Error::protocol("expected tuple array"));
+            }
+            let len = crate::msgpack::value_len(&tail)?;
+            rows.push(tail.split_to(len));
+        }
+        if !tail.is_empty() {
+            return Err(Error::protocol("trailing bytes after DATA"));
+        }
+        Ok(rows)
     }
 
     /// The whole body as a map of `(key, value)`, materialised. For the rare
@@ -440,8 +604,8 @@ impl Response {
     }
 
     /// The pagination position returned when `fetch_position` was set.
-    pub(crate) fn position(&self) -> Option<&str> {
-        self.position.as_deref()
+    pub(crate) const fn take_position(&mut self) -> Option<String> {
+        self.position.take()
     }
 
     /// The watched key and its data for an event packet.
@@ -474,27 +638,32 @@ fn decode_error_map(bytes: &[u8], code: u32) -> Result<ServerError> {
         .and_then(Value::as_array)
         .ok_or_else(|| Error::protocol("MP_ERROR without a stack"))?;
 
-    let mut frames = stack.iter().map(decode_error_frame).collect::<Result<Vec<_>>>()?;
-    if frames.is_empty() {
-        return Ok(ServerError::from_message(code, "empty error stack"));
+    let (first, causes) =
+        stack.split_first().ok_or_else(|| Error::protocol("empty error stack"))?;
+    let mut outer = decode_error_frame(first)?;
+    if outer.code != ErrorCode(code) {
+        return Err(Error::protocol("MP_ERROR code disagrees with header"));
     }
-    let mut outer = frames.remove(0);
-    outer.cause = frames;
+    outer.cause = causes.iter().map(decode_error_frame).collect::<Result<_>>()?;
     Ok(outer)
 }
 
 fn decode_error_frame(frame: &Value) -> Result<ServerError> {
     let entries = frame.as_map().ok_or_else(|| Error::protocol("MP_ERROR frame is not a map"))?;
     let mut err = ServerError::from_message(0, "");
+    let mut code = None;
+    let mut message = None;
     for (k, v) in entries {
         match k.as_u64().and_then(|k| u8::try_from(k).ok()) {
             Some(error_key::TYPE) => err.kind = lossy_str(v),
             Some(error_key::FILE) => err.file = v.as_str().map(str::to_owned),
             Some(error_key::LINE) => err.line = v.as_u64(),
-            Some(error_key::MESSAGE) => err.message = lossy_str(v),
+            Some(error_key::MESSAGE) if matches!(v, Value::String(_)) => {
+                message = Some(lossy_str(v));
+            }
             Some(error_key::ERRNO) => err.errno = v.as_u64().unwrap_or(0),
             Some(error_key::ERRCODE) => {
-                err.code = ErrorCode(v.as_u64().and_then(|c| u32::try_from(c).ok()).unwrap_or(0));
+                code = v.as_u64().and_then(|c| u32::try_from(c).ok());
             }
             Some(error_key::FIELDS) => {
                 err.fields = v
@@ -510,6 +679,8 @@ fn decode_error_frame(frame: &Value) -> Result<ServerError> {
             _ => {}
         }
     }
+    err.code = ErrorCode(code.ok_or_else(|| Error::protocol("missing MP_ERROR code"))?);
+    err.message = message.ok_or_else(|| Error::protocol("missing MP_ERROR message"))?;
     Ok(err)
 }
 
@@ -741,6 +912,78 @@ mod tests {
         let mut codec = Codec::new(1024);
         let err = codec.decode(&mut framed).unwrap_err();
         assert!(err.to_string().contains("1024"), "{err}");
+    }
+
+    #[test]
+    fn reconnect_requirements_distinguish_stream_and_body_options() {
+        use crate::iproto::Feature;
+        let mask = |req: Request| Request::requirements(&req.finish().unwrap()).unwrap();
+        let bit = |feature: Feature| 1_u64 << feature.code();
+        assert_eq!(mask(Request::new(request::CALL, 1, None)), 0);
+        assert_eq!(
+            mask(Request::new(request::BEGIN, 1, Some(1)).bool(key::IS_SYNC, true)),
+            bit(Feature::Streams) | bit(Feature::Transactions) | bit(Feature::IsSync)
+        );
+        let (select, count) = Request::new(request::SELECT, 1, None)
+            .str(key::SPACE_NAME, "s")
+            .bool(key::FETCH_POSITION, true)
+            .counted_array(key::KEY, &(1, 2))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(mask(select), bit(Feature::SpaceAndIndexNames) | bit(Feature::Pagination));
+    }
+
+    #[test]
+    fn length_limits_do_not_wrap() {
+        let mut framed = BytesMut::from(&[0xcf, 255, 255, 255, 255, 255, 255, 255, 255][..]);
+        assert!(Codec::new(usize::MAX).decode(&mut framed).is_err());
+        assert!(request_len(DEFAULT_MAX_PACKET + 1).is_err());
+    }
+
+    fn reply(bytes: &'static [u8]) -> Result<Response> {
+        Response::parse(&Bytes::from_static(bytes))
+    }
+
+    #[test]
+    fn routing_requires_explicit_sync_and_valid_payloads() {
+        assert!(reply(&[0x81, 0, 0]).is_err());
+        assert_eq!(reply(&[0x82, 0, 0, 1, 0]).unwrap().sync, 0);
+        assert!(reply(&[0x83, 0, 0, 1, 0, 1, 1]).is_err());
+        assert!(reply(&[0x82, 0, 0xcc, 0x80, 1, 0, 0x80]).is_err());
+        assert!(reply(&[0x81, 0, 0x4c, 0x81, 0x57, 0xa1, 0xff]).is_err());
+        assert!(reply(&[0x82, 0, 0, 1, 0, 0x80, 0xc0]).is_err());
+    }
+
+    #[test]
+    fn incomplete_error_frames_preserve_header_code() {
+        let error = reply(&[0x82, 0, 0xcd, 0x80, 32, 1, 0]).unwrap().into_error();
+        assert_eq!(error.code, ErrorCode(32));
+        let error = reply(&[
+            0x82, 0, 0xcd, 0x80, 32, 1, 0, 0x82, 0x31, 0xa1, b'x', 0x52, 0x81, 0, 0x91, 0x80,
+        ])
+        .unwrap()
+        .into_error();
+        assert_eq!(error.code, ErrorCode(32));
+        assert_eq!(error.message, "x");
+    }
+
+    #[test]
+    fn final_data_is_consumed_exactly() {
+        for bytes in [
+            &[0x82, 0, 0, 1, 1, 0x81, 0x30, 0x91, 0x91],
+            &[0x82, 0, 0, 1, 1, 0x81, 0x30, 0x90, 0xc0],
+        ] {
+            let response = reply(bytes).unwrap();
+            assert!(response.data::<Vec<Vec<u64>>>().is_err());
+            assert!(response.into_raw_rows().is_err());
+        }
+        let rows =
+            reply(&[0x82, 0, 0, 1, 1, 0x81, 0x30, 0x92, 0xdc, 0, 1, 0xcc, 1, 0x91, 0xd4, 2, 3])
+                .unwrap()
+                .into_raw_rows()
+                .unwrap();
+        assert_eq!(rows[0].as_ref(), &[0xdc, 0, 1, 0xcc, 1]);
+        assert_eq!(rows[1].as_ref(), &[0x91, 0xd4, 2, 3]);
     }
 
     /// A frame whose body is raw bytes rather than a `Value`.

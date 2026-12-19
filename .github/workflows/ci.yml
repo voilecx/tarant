@@ -13,7 +13,7 @@ env:
 jobs:
   check:
     name: fmt · clippy · docs
-    runs-on: avrea-ubuntu-latest-2-vcpu
+    runs-on: bp-ubuntu-24-x64-2x
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +28,7 @@ jobs:
 
   test:
     name: Tarantool ${{ matrix.tarantool }}
-    runs-on: avrea-ubuntu-latest-2-vcpu
+    runs-on: bp-ubuntu-24-x64-2x
     strategy:
       fail-fast: false
       matrix:
@@ -38,26 +38,59 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v5
+        with:
+          repository: tarantool/queue
+          ref: 03cece7679b6fb6b6f94b90af2842db91cc2cdf8 # 1.5.0
+          path: .queue
+          persist-credentials: false
       - run: docker compose up --wait
         env:
           TARANTOOL_VERSION: ${{ matrix.tarantool }}
-      - run: cargo test --all-features
+      - run: |
+          docker compose exec -T tarantool mkdir -p /usr/local/share/tarantool
+          docker compose cp .queue/queue tarantool:/usr/local/share/tarantool/queue
+      - run: cargo test --locked --all-features
         env:
           TARANT_TEST_ADDR: tarantool://tarant:tarant@127.0.0.1:3301
+          TARANT_TEST_DISPOSABLE: "1"
+          TARANT_TEST_QUEUE: "1"
 
   msrv:
     name: MSRV
-    runs-on: avrea-ubuntu-latest-2-vcpu
+    runs-on: bp-ubuntu-24-x64-2x
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
       # Every feature but `time`, whose patched release needs Rust 1.88.
-      - run: cargo check --features uuid,rust_decimal,chrono,jiff
+      - run: cargo check --locked --features uuid,rust_decimal,chrono,jiff
+      - name: Check minimum conversion APIs
+        run: |
+          cargo update -p chrono --precise 0.4.31
+          cargo update -p rust_decimal --precise 1.22.0
+          cargo check --locked --features chrono,rust_decimal
+
+  compatibility:
+    name: Legacy iproto negotiation
+    runs-on: bp-ubuntu-24-x64-2x
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          for version in 2.10.7 2.11; do
+            docker run -d --rm --name legacy -p 127.0.0.1:3301:3301 \
+              --entrypoint tarantool \
+              "tarantool/tarantool:$version" -e 'box.cfg{listen=3301, memtx_use_mvcc_engine=true}; box.schema.user.create("tarant",{password="tarant"}); box.schema.user.grant("tarant","super")'
+            docker exec legacy tarantool -e 'local c = require("net.box").connect("tarant:tarant@127.0.0.1:3301", {wait_connected=false, reconnect_after=0.2}); os.exit(c:wait_connected(30) and 0 or 1)'
+            TARANT_TEST_ADDR=tarantool://tarant:tarant@127.0.0.1:3301 cargo test --locked --test compat
+            docker stop legacy
+          done
 
   audit:
     name: advisories
-    runs-on: avrea-ubuntu-latest-2-vcpu
+    runs-on: bp-ubuntu-24-x64-2x
     permissions:
       contents: read
       checks: write # the action posts its findings as a check run

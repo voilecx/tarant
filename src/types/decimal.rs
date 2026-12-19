@@ -10,6 +10,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::ext;
 use crate::iproto::ext::DECIMAL;
 
+const PRECISION: u8 = 76;
+// At most 76 significant digits, plus sign, `e`, exponent sign and seven digits.
+const MAX_TEXT: usize = Decimal::MAX_DIGITS + 10;
+// A scale fits in five bytes, then two digits per byte and a sign nibble.
+const MAX_BCD: usize = Decimal::MAX_DIGITS / 2 + 1;
+const MAX_PAYLOAD: usize = 5 + MAX_BCD;
+
 /// An exact decimal number, as Tarantool stores it.
 ///
 /// Holds up to [`MAX_DIGITS`](Self::MAX_DIGITS) significant digits and a
@@ -26,8 +33,9 @@ use crate::iproto::ext::DECIMAL;
 /// assert_eq!(price, "19.990".parse().unwrap()); // compares by value
 /// ```
 ///
-/// Comparison and hashing are numeric: `1.0` equals `1.00`. Display keeps
-/// the scale the value was created with, as Tarantool does.
+/// Comparison and hashing are numeric: `1.0` equals `1.00`. Display preserves
+/// fractional zeros and uses exponent notation for unusually large scales or
+/// integers wider than 76 digits. Parsing that text gives the same value.
 #[derive(Clone)]
 pub struct Decimal {
     negative: bool,
@@ -39,12 +47,15 @@ pub struct Decimal {
 
 impl Decimal {
     /// The most significant digits Tarantool 3.5 accepts.
-    pub const MAX_DIGITS: usize = 76;
+    pub const MAX_DIGITS: usize = PRECISION as usize;
 
-    /// The widest adjusted exponent (`exponent + digits − 1`) the server
+    /// The largest adjusted exponent (`exponent + digits − 1`) the server
     /// accepts, from its decNumber limits. `1e999999` parses, `1e1000000`
     /// does not.
     pub const MAX_EXPONENT: i32 = 999_999;
+
+    // Subnormals can use one more place for every unused significant digit.
+    const MAX_SCALE: i32 = Self::MAX_EXPONENT + PRECISION as i32 - 1;
 
     /// The number zero.
     pub fn zero() -> Self {
@@ -55,10 +66,21 @@ impl Decimal {
     ///
     /// A negative scale is allowed and means trailing zeros: `from_parts(5, -3)`
     /// is `5000`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecimalError`] if the adjusted exponent exceeds `999999`
+    /// or the scale exceeds `1000074` (including subnormal numbers).
     pub fn from_parts(mantissa: i128, scale: i32) -> Result<Self, DecimalError> {
-        let digits: Vec<u8> =
-            mantissa.unsigned_abs().to_string().bytes().map(|b| b - b'0').collect();
-        Self::assemble(mantissa < 0, scale, digits)
+        Self::assemble(mantissa < 0, scale, Self::integer_digits(mantissa.unsigned_abs()))
+    }
+
+    fn integer_digits(value: u128) -> Vec<u8> {
+        let mut digits = value.to_string().into_bytes();
+        for digit in &mut digits {
+            *digit -= b'0';
+        }
+        digits
     }
 
     /// The number of digits after the decimal point (negative for trailing zeros).
@@ -89,44 +111,85 @@ impl Decimal {
     ///
     /// Returns [`DecimalError`] when the significant digits overflow `i128`.
     pub fn mantissa(&self) -> Result<i128, DecimalError> {
-        let mut magnitude = 0i128;
+        // Accumulating with the final sign also covers i128::MIN, whose
+        // magnitude cannot be represented as a positive i128.
+        let mut mantissa = 0i128;
         for &digit in &self.digits {
-            magnitude = magnitude
+            let digit = i128::from(digit);
+            mantissa = mantissa
                 .checked_mul(10)
-                .and_then(|value| value.checked_add(i128::from(digit)))
+                .and_then(|value| value.checked_add(if self.negative { -digit } else { digit }))
                 .ok_or(DecimalError("mantissa does not fit in i128"))?;
         }
-        if self.negative {
-            magnitude =
-                magnitude.checked_neg().ok_or(DecimalError("mantissa does not fit in i128"))?;
-        }
-        Ok(magnitude)
+        Ok(mantissa)
     }
 
     /// The nearest `f64`. Lossy for more than 15–17 significant digits.
+    /// Extreme values may round to signed zero or infinity.
+    ///
+    /// # Panics
+    ///
+    /// Only if the internal decimal formatter produces invalid numeric text.
     pub fn to_f64(&self) -> f64 {
-        self.to_string().parse().unwrap_or(f64::NAN)
+        self.text(&mut [0; MAX_TEXT]).parse().expect("decimal text is valid floating-point input")
     }
 
-    fn assemble(negative: bool, scale: i32, mut digits: Vec<u8>) -> Result<Self, DecimalError> {
-        let leading = digits.iter().take_while(|&&d| d == 0).count();
-        digits.drain(..leading);
-        if digits.is_empty() {
-            // Zero keeps a positive scale ("0.00" displays as "0.00") but is
-            // never negative, and a negative scale means nothing to it.
-            if scale > Self::MAX_EXPONENT {
-                return Err(DecimalError("exponent out of range"));
-            }
-            return Ok(Self { negative: false, scale: scale.max(0), digits: vec![0] });
-        }
+    /// Build a number from significant digits with no leading zeros.
+    fn assemble(negative: bool, scale: i32, digits: Vec<u8>) -> Result<Self, DecimalError> {
         if digits.len() > Self::MAX_DIGITS {
             return Err(DecimalError("more than 76 significant digits"));
         }
-        let adjusted = i64::try_from(digits.len()).unwrap_or(i64::MAX) - 1 - i64::from(scale);
-        if !(-i64::from(Self::MAX_EXPONENT)..=i64::from(Self::MAX_EXPONENT)).contains(&adjusted) {
+        // decimal_unpack reduces the precision below emin by the distance
+        // from emin. Cancelling the digit count gives a fixed scale limit.
+        let precision = i32::try_from(digits.len()).expect("at most 76 digits");
+        if scale > Self::MAX_SCALE || scale < precision - 1 - Self::MAX_EXPONENT {
             return Err(DecimalError("exponent out of range"));
         }
+        if digits == [0] {
+            return Ok(Self { negative: false, scale: scale.max(0), digits });
+        }
         Ok(Self { negative, scale, digits })
+    }
+
+    /// Both fixed and exponent notation fit the same small stack buffer.
+    fn text<'a>(&self, out: &'a mut [u8; MAX_TEXT]) -> &'a str {
+        use std::io::Write as _;
+        let mut pos = usize::from(self.negative);
+        if self.negative {
+            out[0] = b'-';
+        }
+        let scale = self.scale.unsigned_abs() as usize;
+        let exponential = scale > Self::MAX_DIGITS
+            || (self.scale < 0 && self.digits.len() + scale > Self::MAX_DIGITS);
+        let mut point = None;
+        if self.scale > 0 && !exponential {
+            if scale >= self.digits.len() {
+                out[pos..pos + 2].copy_from_slice(b"0.");
+                pos += 2;
+                let zeros = scale - self.digits.len();
+                out[pos..pos + zeros].fill(b'0');
+                pos += zeros;
+            } else {
+                point = Some(self.digits.len() - scale);
+            }
+        }
+        for (index, digit) in self.digits.iter().enumerate() {
+            if point == Some(index) {
+                out[pos] = b'.';
+                pos += 1;
+            }
+            out[pos] = b'0' + digit;
+            pos += 1;
+        }
+        if exponential {
+            let mut tail = &mut out[pos..];
+            write!(tail, "e{}", -self.scale).expect("space for a signed seven-digit exponent");
+            pos = MAX_TEXT - tail.len();
+        } else if self.scale < 0 {
+            out[pos..pos + scale].fill(b'0');
+            pos += scale;
+        }
+        std::str::from_utf8(&out[..pos]).expect("ASCII decimal text")
     }
 
     /// The `(negative, scale, digits)` with trailing zeros folded into the scale.
@@ -158,66 +221,57 @@ impl Decimal {
     }
 
     /// The `MP_DECIMAL` payload: the scale, then packed BCD digits and a sign nibble.
-    pub(crate) fn to_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.digits.len() / 2 + 6);
-        rmp::encode::write_sint(&mut out, i64::from(self.scale)).expect("vec write");
-        let mut nibbles = Vec::with_capacity(self.digits.len() + 2);
-        if self.digits.len() % 2 == 0 {
-            nibbles.push(0);
+    fn payload<'a>(&self, out: &'a mut [u8; MAX_PAYLOAD]) -> &'a [u8] {
+        let mut cursor = &mut out[..];
+        rmp::encode::write_sint(&mut cursor, i64::from(self.scale)).expect("space for i32 scale");
+        let mut pos = MAX_PAYLOAD - cursor.len();
+        let (&last, mut digits) = self.digits.split_last().expect("at least one digit");
+        if digits.len() % 2 == 1 {
+            out[pos] = digits[0];
+            pos += 1;
+            digits = &digits[1..];
         }
-        nibbles.extend_from_slice(&self.digits);
-        nibbles.push(if self.negative { 0x0d } else { 0x0c });
-        out.extend(nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]));
-        out
+        for pair in digits.chunks_exact(2) {
+            out[pos] = (pair[0] << 4) | pair[1];
+            pos += 1;
+        }
+        out[pos] = (last << 4) | if self.negative { 0x0d } else { 0x0c };
+        &out[..=pos]
     }
 
     /// Decode an `MP_DECIMAL` payload.
-    pub(crate) fn from_payload(payload: &[u8]) -> Result<Self, DecimalError> {
+    fn from_payload(payload: &[u8]) -> Result<Self, DecimalError> {
         let mut cursor = payload;
-        let scale: i64 = rmp::decode::read_int(&mut cursor)
-            .map_err(|_| DecimalError("payload does not start with a scale"))?;
-        let scale = i32::try_from(scale).map_err(|_| DecimalError("scale out of range"))?;
-        let mut nibbles = Vec::with_capacity(cursor.len() * 2);
-        for byte in cursor {
-            nibbles.push(byte >> 4);
-            nibbles.push(byte & 0x0f);
+        let scale: i32 = rmp::decode::read_int(&mut cursor)
+            .map_err(|_| DecimalError("payload does not start with an i32 scale"))?;
+        if cursor.len() > MAX_BCD {
+            return Err(DecimalError("packed decimal exceeds 76 digits"));
         }
-        let negative = match nibbles.pop() {
-            Some(0x0a | 0x0c | 0x0e | 0x0f) => false,
-            Some(0x0b | 0x0d) => true,
+        let (&last, pairs) = cursor.split_last().ok_or(DecimalError("missing digits"))?;
+        let negative = match last & 0x0f {
+            0x0a | 0x0c | 0x0e | 0x0f => false,
+            0x0b | 0x0d => true,
             _ => return Err(DecimalError("payload has no sign nibble")),
         };
-        if nibbles.iter().any(|&d| d > 9) {
-            return Err(DecimalError("payload has a non-decimal digit"));
+        let mut digits = Vec::with_capacity(cursor.len() * 2 - 1);
+        for digit in pairs.iter().flat_map(|&byte| [byte >> 4, byte & 0x0f]).chain([last >> 4]) {
+            if digit > 9 {
+                return Err(DecimalError("payload has a non-decimal digit"));
+            }
+            if !digits.is_empty() || digit != 0 {
+                digits.push(digit);
+            }
         }
-        Self::assemble(negative, scale, nibbles)
+        if digits.is_empty() {
+            digits.push(0);
+        }
+        Self::assemble(negative, scale, digits)
     }
 }
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = String::with_capacity(self.digits.len() + 4);
-        if self.negative {
-            out.push('-');
-        }
-        let digit = |d: u8| char::from(b'0' + d);
-        if self.scale <= 0 {
-            out.extend(self.digits.iter().map(|&d| digit(d)));
-            out.extend(std::iter::repeat_n('0', self.scale.unsigned_abs() as usize));
-        } else {
-            let scale = self.scale.unsigned_abs() as usize;
-            if self.digits.len() > scale {
-                let (int, frac) = self.digits.split_at(self.digits.len() - scale);
-                out.extend(int.iter().map(|&d| digit(d)));
-                out.push('.');
-                out.extend(frac.iter().map(|&d| digit(d)));
-            } else {
-                out.push_str("0.");
-                out.extend(std::iter::repeat_n('0', scale - self.digits.len()));
-                out.extend(self.digits.iter().map(|&d| digit(d)));
-            }
-        }
-        f.pad(&out)
+        f.pad(self.text(&mut [0; MAX_TEXT]))
     }
 }
 
@@ -249,12 +303,18 @@ impl FromStr for Decimal {
         if int.is_empty() && frac.is_empty() {
             return Err(DecimalError("no digits"));
         }
-        let mut digits = Vec::with_capacity(int.len() + frac.len());
-        for byte in int.bytes().chain(frac.bytes()) {
+        let mut digits = Vec::with_capacity((int.len() + frac.len()).min(Self::MAX_DIGITS));
+        for byte in int.bytes().chain(frac.bytes()).skip_while(|&b| b == b'0') {
             if !byte.is_ascii_digit() {
                 return Err(DecimalError("not a decimal number"));
             }
+            if digits.len() == Self::MAX_DIGITS {
+                return Err(DecimalError("more than 76 significant digits"));
+            }
             digits.push(byte - b'0');
+        }
+        if digits.is_empty() {
+            digits.push(0);
         }
         let scale = i32::try_from(frac.len())
             .ok()
@@ -327,26 +387,25 @@ impl TryFrom<u128> for Decimal {
     type Error = DecimalError;
 
     fn try_from(value: u128) -> Result<Self, DecimalError> {
-        value.to_string().parse()
+        Self::assemble(false, 0, Self::integer_digits(value))
     }
 }
 
 impl Serialize for Decimal {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        ext::serialize(DECIMAL, &self.to_payload(), s)
+        ext::serialize(DECIMAL, self.payload(&mut [0; MAX_PAYLOAD]), s)
     }
 }
 
 impl<'de> Deserialize<'de> for Decimal {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let payload = ext::deserialize_tagged(d, DECIMAL, "a decimal")?;
-        Self::from_payload(&payload).map_err(serde::de::Error::custom)
+        ext::deserialize_tagged(d, DECIMAL, "a decimal", Self::from_payload)
     }
 }
 
 impl From<Decimal> for rmpv::Value {
     fn from(value: Decimal) -> Self {
-        Self::Ext(DECIMAL, value.to_payload())
+        Self::Ext(DECIMAL, value.payload(&mut [0; MAX_PAYLOAD]).to_vec())
     }
 }
 
@@ -373,10 +432,34 @@ impl From<rust_decimal::Decimal> for Decimal {
 impl TryFrom<Decimal> for rust_decimal::Decimal {
     type Error = DecimalError;
 
-    /// Fails when the value needs more precision than `rust_decimal` holds.
-    fn try_from(value: Decimal) -> Result<Self, DecimalError> {
-        Self::from_str_exact(&value.to_string())
-            .map_err(|_| DecimalError("does not fit in a rust_decimal::Decimal"))
+    /// Exact conversion. Keeps the fractional scale where possible, removing
+    /// only redundant zeros to fit the 96-bit mantissa and scale `0..=28`.
+    fn try_from(mut value: Decimal) -> Result<Self, DecimalError> {
+        const RANGE: DecimalError = DecimalError("does not fit in a rust_decimal::Decimal");
+        if value.is_zero() {
+            value.scale = value.scale.min(28);
+        }
+        while value.scale > 0
+            && (value.scale > 28 || value.digits.len() > 29)
+            && value.digits.last() == Some(&0)
+        {
+            value.digits.pop();
+            value.scale -= 1;
+        }
+        if !(-28..=28).contains(&value.scale) || value.digits.len() > 29 {
+            return Err(RANGE);
+        }
+        let mut mantissa = value.mantissa()?;
+        if value.scale < 0 {
+            mantissa =
+                mantissa.checked_mul(10_i128.pow(value.scale.unsigned_abs())).ok_or(RANGE)?;
+            value.scale = 0;
+        } else if value.scale > 0 && mantissa.unsigned_abs() >= 1 << 96 && mantissa % 10 == 0 {
+            // A 29-digit mantissa may still just exceed 96 bits.
+            mantissa /= 10;
+            value.scale -= 1;
+        }
+        Self::try_from_i128_with_scale(mantissa, value.scale.unsigned_abs()).map_err(|_| RANGE)
     }
 }
 
@@ -400,11 +483,11 @@ mod tests {
     fn matches_the_documented_encodings() {
         // -12.34 → d6 01 | 02 01 23 4d (fixext 4, scale 2, digits 1 2 3 4, minus).
         let value: Decimal = "-12.34".parse().unwrap();
-        assert_eq!(value.to_payload(), [0x02, 0x01, 0x23, 0x4d]);
+        assert_eq!(value.payload(&mut [0; MAX_PAYLOAD]), [0x02, 0x01, 0x23, 0x4d]);
         assert_eq!(rmp_serde::to_vec(&value).unwrap(), [0xd6, 0x01, 0x02, 0x01, 0x23, 0x4d]);
         // 0.000000000000000000000000000000000010 → c7 03 01 | 24 01 0c.
         let tiny: Decimal = "0.000000000000000000000000000000000010".parse().unwrap();
-        assert_eq!(tiny.to_payload(), [0x24, 0x01, 0x0c]);
+        assert_eq!(tiny.payload(&mut [0; MAX_PAYLOAD]), [0x24, 0x01, 0x0c]);
         assert_eq!(rmp_serde::to_vec(&tiny).unwrap(), [0xc7, 0x03, 0x01, 0x24, 0x01, 0x0c]);
     }
 
@@ -461,7 +544,7 @@ mod tests {
         assert_eq!(Decimal::from_parts(0, -5).unwrap().scale(), 0);
         assert_eq!("-0.00".parse::<Decimal>().unwrap().to_string(), "0.00");
         // And the payload round-trips.
-        assert_eq!(zero.to_payload(), [0x02, 0x0c]);
+        assert_eq!(zero.payload(&mut [0; MAX_PAYLOAD]), [0x02, 0x0c]);
         assert_eq!(Decimal::from_payload(&[0x02, 0x0c]).unwrap(), zero);
     }
 
@@ -471,16 +554,95 @@ mod tests {
         assert!("1e1000000".parse::<Decimal>().is_err());
         assert!("1e2147483647".parse::<Decimal>().is_err());
         assert!("1e-1000100".parse::<Decimal>().is_err());
-        // Zero with an out-of-range positive scale fails too; a negative
-        // one is meaningless and normalises instead.
-        assert!("0e-1000000".parse::<Decimal>().is_err());
+        assert!("0e-1000075".parse::<Decimal>().is_err());
         // From a payload too: scale -2_000_000 on a non-zero mantissa.
         let mut payload = Vec::new();
         rmp::encode::write_sint(&mut payload, -2_000_000).unwrap();
         payload.push(0x1c); // digit 1, sign '+'
         assert!(Decimal::from_payload(&payload).is_err());
         assert!(Decimal::from_parts(1, -1_000_000).is_err());
-        assert!(Decimal::from_parts(0, 1_000_000).is_err());
+        assert!(Decimal::from_parts(0, 1_000_075).is_err());
+    }
+
+    #[test]
+    fn signed_mantissa_includes_both_endpoints() {
+        for n in [i128::MIN, -1, 0, 1, i128::MAX] {
+            assert_eq!(Decimal::from_parts(n, 2).unwrap().mantissa().unwrap(), n);
+        }
+        for text in
+            ["170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"]
+        {
+            assert!(text.parse::<Decimal>().unwrap().mantissa().is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_subnormal_scales_on_wire_and_in_text() {
+        for scale in [1_000_000_i32, 1_000_074, 1_000_075] {
+            for digit in [0_u8, 1] {
+                let mut payload = vec![0xce];
+                payload.extend_from_slice(&scale.to_be_bytes());
+                payload.push((digit << 4) | 0x0c);
+                let wire = Decimal::from_payload(&payload);
+                let parsed = format!("{digit}e-{scale}").parse::<Decimal>();
+                if scale == 1_000_075 {
+                    assert!(wire.is_err());
+                    assert!(parsed.is_err());
+                } else {
+                    let number = wire.unwrap();
+                    assert_eq!(number.scale(), scale);
+                    assert_eq!(number, parsed.unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_precisions_round_trip_at_scale_boundaries() {
+        let digits = "9876543210".repeat(8);
+        for precision in 1..=Decimal::MAX_DIGITS {
+            for scale in [-999_924, -76, -1, 0, 1, 76, 77, 1_000_074] {
+                let value =
+                    format!("-{}e{}", &digits[..precision], -scale).parse::<Decimal>().unwrap();
+                let text = value.to_string();
+                assert!(text.len() <= MAX_TEXT);
+                assert_eq!(text.parse::<Decimal>().unwrap(), value, "{text}");
+                let bytes = rmp_serde::to_vec(&value).unwrap();
+                let back: Decimal = rmp_serde::from_slice(&bytes).unwrap();
+                assert_eq!(back, value);
+                assert_eq!(back.scale(), scale);
+                assert_eq!(back.precision(), precision);
+            }
+        }
+    }
+
+    #[test]
+    fn float_conversion_handles_extreme_exponents() {
+        let float = |s: &str| s.parse::<Decimal>().unwrap().to_f64();
+        assert!(float("1e999999").is_infinite());
+        assert_eq!(float("-1e-1000074").to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(float("5e-324").to_bits(), 1);
+    }
+
+    #[cfg(feature = "rust_decimal")]
+    #[test]
+    fn rust_decimal_requires_exact_representability() {
+        let convert = |s: &str| rust_decimal::Decimal::try_from(s.parse::<Decimal>().unwrap());
+        for text in ["1e999999", "1e-1000074", "1e-29", "79228162514264337593543950336"] {
+            assert!(convert(text).is_err(), "{text}");
+        }
+        for text in [
+            "1e28",
+            "1e-28",
+            "-79228162514264337593543950335",
+            "8000000000000000000000000000.0",
+            "10e-29",
+            "0e-1000074",
+        ] {
+            let result = convert(text).unwrap();
+            assert_eq!(Decimal::from(result), text.parse::<Decimal>().unwrap());
+        }
+        assert_eq!(convert("12.30").unwrap().scale(), 2);
     }
 
     #[test]
@@ -514,5 +676,8 @@ mod tests {
         assert!("1".repeat(77).parse::<Decimal>().is_err());
         assert!(Decimal::from_payload(&[0x02, 0x01, 0x2f, 0x40]).is_err()); // digit 0xf
         assert!(Decimal::from_payload(&[]).is_err());
+        let mut oversized = [0; MAX_BCD + 2];
+        oversized[MAX_BCD + 1] = 0x0c;
+        assert!(Decimal::from_payload(&oversized).is_err());
     }
 }
