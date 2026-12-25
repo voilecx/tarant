@@ -56,7 +56,8 @@ name-addressed spaces. `tarant` is written against the 3.x protocol and the
 - **Types at the boundary.** A tuple is anything `serde` turns into a
   MessagePack array: a struct, a tuple, a `Vec`. Use `NamedArg(options)` to
   pass a struct as one named Lua table. `call` and `eval` decode the entire
-  return list: use `(T,)` for a single result, not `T`.
+  return list. Use `call_one::<T>` or `eval_one::<T>` when a function must
+  return exactly one value, including an array or a nullable result.
 - **Errors you can branch on.** A rejection arrives as `ServerError` carrying
   the numeric `ErrorCode` and the full error stack. Match on
   `ErrorCode::TUPLE_FOUND`, never on a message string.
@@ -83,6 +84,11 @@ name-addressed spaces. `tarant` is written against the 3.x protocol and the
 | Types | `decimal` (up to 76 digits on Tarantool 3.5+), `uuid`, `datetime`, `interval` |
 | Session push | Legacy `box.session.push` chunks; prefer `box.broadcast` and watchers |
 | Protocol | feature negotiation, `chap-sha1` auth, graceful-shutdown handling, `MP_ERROR` stacks |
+
+To read the newest tuple under a composite key prefix, use
+`events.select(player).iterator(Iter::Req).first().await?`. This requests at
+most one row in reverse equality order, returning `Option<Event>` without a
+result vector. `first()` also respects secondary indexes, offsets and cursors.
 
 ## Cursor pagination
 

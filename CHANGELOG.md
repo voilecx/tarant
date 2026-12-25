@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Select::first` returns one optional row in index order without a result
+  vector. `Client` and `Stream` support `call_one` and `eval_one` for Lua
+  functions returning exactly one value. Added `ErrorCode::ALTER_SPACE`.
+
 ## [0.5.0] — 2026-12-19
 
 ### Changed

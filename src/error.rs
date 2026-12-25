@@ -211,6 +211,8 @@ impl ErrorCode {
     pub const READONLY: Self = Self(7);
     /// `ER_SPACE_EXISTS`.
     pub const SPACE_EXISTS: Self = Self(10);
+    /// `ER_ALTER_SPACE`: the server could not modify a space.
+    pub const ALTER_SPACE: Self = Self(12);
     /// `ER_FIELD_TYPE`: a tuple field does not match the space format.
     pub const FIELD_TYPE: Self = Self(23);
     /// `ER_PROC_LUA`: a Lua error inside `call`/`eval`.

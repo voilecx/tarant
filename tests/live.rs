@@ -145,6 +145,12 @@ async fn exact_lookup_rejects_even_a_unique_prefix() {
         assert!(matches!(rows.get((8,)).await, Err(Error::InvalidInput(_))));
         assert_eq!(rows.get((7, 9)).await.expect("complete key"), Some((7, 9)));
         assert_eq!(rows.get((7, 8)).await.expect("absent full key"), None);
+        rows.insert(&(7, 11)).await.expect("insert newer row");
+        rows.insert(&(8, 12)).await.expect("insert other prefix");
+        assert_eq!(rows.select(7).iterator(Iter::Req).first().await.unwrap(), Some((7, 11)));
+        assert_eq!(rows.select(7).offset(1).first().await.unwrap(), Some((7, 11)));
+        assert_eq!(rows.select(7).offset(2).first().await.unwrap(), None);
+        assert_eq!(rows.select(7).limit(0).first().await.unwrap(), None);
     })
     .await;
 }
@@ -179,6 +185,12 @@ async fn select_walks_a_secondary_index() {
         assert_eq!(all.iter().map(|u| u.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
         let too_large = u64::from(u32::MAX) + 1;
         assert!(matches!(users.select(()).limit(too_large).await, Err(Error::InvalidInput(_))));
+        assert!(matches!(
+            users.select(()).limit(too_large).first().await,
+            Err(Error::InvalidInput(_))
+        ));
+        let first = users.index("age").select(30).iterator(Iter::Ge).first().await.unwrap();
+        assert_eq!(first.as_ref(), adults.first());
         assert!(matches!(users.select(()).offset(too_large).await, Err(Error::InvalidInput(_))));
 
         let limited: Vec<User> =
@@ -256,6 +268,17 @@ async fn call_and_eval_carry_typed_arguments() {
 
     let (min, max): (i64, i64) = client.eval("return 1, 9", ()).await.expect("eval multi");
     assert_eq!((min, max), (1, 9));
+    assert_eq!(client.call_one::<u64>("math.abs", -5).await.unwrap(), 5);
+    assert_eq!(client.eval_one::<Option<u64>>("return nil", ()).await.unwrap(), None);
+    assert_eq!(client.eval_one::<(u32, u32)>("return {1,9}", ()).await.unwrap(), (1, 9));
+    for expr in ["return", "return 1, 9"] {
+        assert!(matches!(client.eval_one::<u64>(expr, ()).await, Err(Error::Decode(_))));
+    }
+    let mut tx = client.stream();
+    tx.begin(Isolation::ReadConfirmed).await.unwrap();
+    assert_eq!(tx.call_one::<u64>("math.abs", -9).await.unwrap(), 9);
+    assert!(tx.eval_one::<bool>("return box.is_in_txn()", ()).await.unwrap());
+    tx.rollback().await.unwrap();
 
     // A Lua error comes back as a matchable server error, not a panic.
     let err = client

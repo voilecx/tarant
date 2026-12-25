@@ -101,6 +101,13 @@ impl Client {
         self.handle.request(sync, packet).await?.data()
     }
 
+    /// Call a stored function that returns exactly one value, not a return list.
+    /// Use `Option<T>` for a single Lua `nil`; zero or multiple values are errors.
+    pub async fn call_one<T: DeserializeOwned>(&self, name: &str, args: impl Args) -> Result<T> {
+        let (value,) = self.call(name, args).await?;
+        Ok(value)
+    }
+
     /// Evaluate Lua with `args`, decoding the return list as for [`call`](Self::call).
     ///
     /// Requires the `guest` user to have `execute` on `universe`, or an
@@ -113,6 +120,13 @@ impl Client {
             .array(key::TUPLE, &args)?
             .finish()?;
         self.handle.request(sync, packet).await?.data()
+    }
+
+    /// Evaluate Lua that returns exactly one value. Like [`Self::call_one`],
+    /// this rejects an empty return list and does not discard extra results.
+    pub async fn eval_one<T: DeserializeOwned>(&self, expr: &str, args: impl Args) -> Result<T> {
+        let (value,) = self.eval(expr, args).await?;
+        Ok(value)
     }
 
     /// Call a stored function that streams results with `box.session.push()`.
@@ -803,6 +817,18 @@ impl<T> Select<T> {
         Paged(self)
     }
 
+    /// Fetch at most the first matching tuple in the requested index order.
+    ///
+    /// Unlike [`Space::get`], this accepts key prefixes and secondary indexes.
+    /// Preserves the offset, cursor and a zero limit. No result vector is built.
+    pub async fn first(self) -> Result<Option<T>>
+    where
+        T: DeserializeOwned,
+    {
+        let (handle, sync, packet) = self.build_capped(1)?;
+        one(handle.request(sync, packet).await?.data_bytes())
+    }
+
     /// Execute the select without decoding or re-encoding the tuples.
     pub async fn raw(self) -> Result<Vec<RawTuple>> {
         let (handle, sync, packet) = self.build()?;
@@ -811,6 +837,10 @@ impl<T> Select<T> {
     }
 
     fn build(self) -> Result<(Handle, u64, Bytes)> {
+        self.build_capped(u32::MAX)
+    }
+
+    fn build_capped(self, cap: u32) -> Result<(Handle, u64, Bytes)> {
         check_names(&self.handle)?;
         if (self.after.is_some() || self.fetch_position)
             && !self.handle.supports(Feature::Pagination)
@@ -833,7 +863,7 @@ impl<T> Select<T> {
         if self.offset > 0 {
             req = req.uint(key::OFFSET, self.offset);
         }
-        req = req.uint(key::LIMIT, limit);
+        req = req.uint(key::LIMIT, limit.min(u64::from(cap)));
         match self.after {
             Some(After::Position(position)) => req = req.str(key::AFTER_POSITION, &position),
             Some(After::Tuple(tuple)) => req = req.raw(key::AFTER_TUPLE, &tuple?),

@@ -220,6 +220,26 @@ impl Stream {
         self.lua(request::EVAL, key::EXPR, expr, args).await
     }
 
+    /// Like [`Client::call_one`](crate::Client::call_one), within this stream.
+    pub async fn call_one<T: DeserializeOwned>(
+        &mut self,
+        name: &str,
+        args: impl Args,
+    ) -> Result<T> {
+        let (value,) = self.call(name, args).await?;
+        Ok(value)
+    }
+
+    /// Like [`Client::eval_one`](crate::Client::eval_one), within this stream.
+    pub async fn eval_one<T: DeserializeOwned>(
+        &mut self,
+        expr: &str,
+        args: impl Args,
+    ) -> Result<T> {
+        let (value,) = self.eval(expr, args).await?;
+        Ok(value)
+    }
+
     async fn lua<R: DeserializeOwned>(
         &mut self,
         ty: u64,
