@@ -6,11 +6,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-26
+
 ### Added
 
 - `Select::first` returns one optional row in index order without a result
   vector. `Client` and `Stream` support `call_one` and `eval_one` for Lua
   functions returning exactly one value. Added `ErrorCode::ALTER_SPACE`.
+- `Select::first_raw` fetches one optional tuple by key prefix or secondary
+  index, preserving the original MessagePack bytes and cursor semantics.
+
+### Changed
+
+- `Space::get_raw` validates and returns a single tuple directly, without
+  allocating a result vector or splitting a second shared buffer handle.
 
 ## [0.5.0] — 2026-12-19
 
@@ -221,7 +230,8 @@ First release.
 - Automatic reconnection with backoff: the handshake is replayed and every
   watcher re-subscribed.
 
-[Unreleased]: https://github.com/voilecx/tarant/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/voilecx/tarant/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/voilecx/tarant/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/voilecx/tarant/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/voilecx/tarant/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/voilecx/tarant/compare/v0.2.1...v0.3.0

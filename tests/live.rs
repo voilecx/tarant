@@ -148,6 +148,10 @@ async fn exact_lookup_rejects_even_a_unique_prefix() {
         rows.insert(&(7, 11)).await.expect("insert newer row");
         rows.insert(&(8, 12)).await.expect("insert other prefix");
         assert_eq!(rows.select(7).iterator(Iter::Req).first().await.unwrap(), Some((7, 11)));
+        assert_eq!(
+            rows.select(7).iterator(Iter::Req).first_raw().await.unwrap(),
+            rows.get_raw((7, 11)).await.unwrap()
+        );
         assert_eq!(rows.select(7).offset(1).first().await.unwrap(), Some((7, 11)));
         assert_eq!(rows.select(7).offset(2).first().await.unwrap(), None);
         assert_eq!(rows.select(7).limit(0).first().await.unwrap(), None);
@@ -165,6 +169,11 @@ async fn raw_tuple_keeps_non_utf8_strings_as_strings() {
         rows.replace_raw(&tuple).await.expect("write raw tuple");
         let back = rows.get_raw(1).await.expect("read raw tuple").expect("row");
         assert_eq!(back.as_bytes(), tuple.as_bytes());
+        let raw = client.space::<RawTuple>(&name);
+        assert_eq!(raw.get_raw(2).await.unwrap(), None);
+        assert_eq!(raw.select(1).limit(0).first_raw().await.unwrap(), None);
+        assert_eq!(raw.index("age").select(30).first_raw().await.unwrap(), Some(tuple));
+        assert_eq!(raw.index("age").select(30).offset(1).first_raw().await.unwrap(), None);
     })
     .await;
 }

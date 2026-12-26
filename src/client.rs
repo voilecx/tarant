@@ -560,11 +560,7 @@ impl<T> Space<T> {
 
     /// Fetch the exact primary key without re-encoding the returned tuple.
     pub async fn get_raw(&self, key: impl Key) -> Result<Option<RawTuple>> {
-        let mut rows = self.dml().get(key).await?.into_raw_rows()?;
-        if rows.len() > 1 {
-            return Err(Error::protocol("multiple tuples returned by get"));
-        }
-        Ok(rows.pop().map(RawTuple))
+        Ok(self.dml().get(key).await?.into_raw_one()?.map(RawTuple))
     }
 
     /// Insert a tuple with its original field encodings.
@@ -827,6 +823,13 @@ impl<T> Select<T> {
     {
         let (handle, sync, packet) = self.build_capped(1)?;
         one(handle.request(sync, packet).await?.data_bytes())
+    }
+
+    /// Like [`Self::first`], but retain the tuple's original `MessagePack` bytes.
+    /// Supports secondary indexes and prefixes without requiring `T: Deserialize`.
+    pub async fn first_raw(self) -> Result<Option<RawTuple>> {
+        let (handle, sync, packet) = self.build_capped(1)?;
+        Ok(handle.request(sync, packet).await?.into_raw_one()?.map(RawTuple))
     }
 
     /// Execute the select without decoding or re-encoding the tuples.

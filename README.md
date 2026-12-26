@@ -12,7 +12,7 @@ end to end, and stays out of your way.
 
 ```toml
 [dependencies]
-tarant = "0.5"
+tarant = "0.6"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -89,6 +89,8 @@ To read the newest tuple under a composite key prefix, use
 `events.select(player).iterator(Iter::Req).first().await?`. This requests at
 most one row in reverse equality order, returning `Option<Event>` without a
 result vector. `first()` also respects secondary indexes, offsets and cursors.
+Use `first_raw()` for the same lookup when copying an encoded tuple, including
+non-UTF-8 strings and extension fields, without deserializing it.
 
 ## Cursor pagination
 

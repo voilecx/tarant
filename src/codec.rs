@@ -328,6 +328,13 @@ fn put_uint(buf: &mut Vec<u8>, k: u8, v: u64) {
     rmp::encode::write_uint(buf, v).expect("vec write");
 }
 
+fn raw_row_len(bytes: &[u8]) -> Result<usize> {
+    if !is_array_marker(bytes.first().copied()) {
+        return Err(Error::protocol("expected tuple array"));
+    }
+    crate::msgpack::value_len(bytes)
+}
+
 const fn is_array_marker(marker: Option<u8>) -> bool {
     matches!(marker, Some(0x90..=0x9f | 0xdc | 0xdd))
 }
@@ -516,8 +523,7 @@ impl Response {
         Ok(result)
     }
 
-    /// Split DATA without re-encoding tuple fields or dropping their array markers.
-    pub(crate) fn into_raw_rows(self) -> Result<Vec<Bytes>> {
+    fn raw_data(self) -> Result<(u32, Bytes)> {
         let (start, end) = self.data.ok_or_else(|| Error::protocol("missing DATA"))?;
         let mut tail = self.body;
         tail.truncate(end);
@@ -526,12 +532,25 @@ impl Response {
         let count = rmp::decode::read_array_len(&mut cursor)
             .map_err(|_| Error::protocol("expected DATA array"))?;
         tail.advance(tail.len() - cursor.len());
+        Ok((count, tail))
+    }
+
+    /// Take a single raw row without a result vector or an extra shared buffer handle.
+    pub(crate) fn into_raw_one(self) -> Result<Option<Bytes>> {
+        let (count, tail) = self.raw_data()?;
+        match count {
+            0 if tail.is_empty() => Ok(None),
+            1 if raw_row_len(&tail)? == tail.len() => Ok(Some(tail)),
+            _ => Err(Error::protocol("expected zero or one complete tuple in DATA")),
+        }
+    }
+
+    /// Split DATA without re-encoding tuple fields or dropping their array markers.
+    pub(crate) fn into_raw_rows(self) -> Result<Vec<Bytes>> {
+        let (count, mut tail) = self.raw_data()?;
         let mut rows = Vec::new();
         for _ in 0..count {
-            if !is_array_marker(tail.first().copied()) {
-                return Err(Error::protocol("expected tuple array"));
-            }
-            let len = crate::msgpack::value_len(&tail)?;
+            let len = raw_row_len(&tail)?;
             rows.push(tail.split_to(len));
         }
         if !tail.is_empty() {
@@ -965,6 +984,30 @@ mod tests {
         .into_error();
         assert_eq!(error.code, ErrorCode(32));
         assert_eq!(error.message, "x");
+    }
+
+    #[test]
+    fn single_raw_row_checks_cardinality_and_exact_tuple_boundaries() {
+        let decode = |data: &[u8]| {
+            let mut packet = vec![0x82, 0, 0, 1, 1, 0x81, 0x30];
+            packet.extend_from_slice(data);
+            Response::parse(&Bytes::from(packet))?.into_raw_one()
+        };
+        assert_eq!(decode(&[0x90]).unwrap(), None);
+        assert_eq!(
+            decode(&[0x91, 0xdc, 0, 1, 0xa1, 0xff]).unwrap().unwrap().as_ref(),
+            &[0xdc, 0, 1, 0xa1, 0xff]
+        );
+        for bad in [
+            &[0x90, 0][..],
+            &[0x91, 1],
+            &[0x91, 0x91],
+            &[0x91, 0x90, 0],
+            &[0x92, 0x90, 0x90],
+            &[0xdd, 255, 255, 255, 255],
+        ] {
+            assert!(matches!(decode(bad), Err(Error::Protocol(_))), "{bad:?}");
+        }
     }
 
     #[test]
