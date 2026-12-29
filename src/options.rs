@@ -4,6 +4,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
+#[cfg(feature = "tls")]
+use crate::TlsOptions;
 use crate::error::{Error, Result};
 
 /// Default iproto port.
@@ -28,6 +30,8 @@ pub const DEFAULT_PORT: u16 = 3301;
 #[derive(Clone)]
 pub struct ConnectOptions {
     addr: String,
+    #[cfg(feature = "tls")]
+    pub(crate) tls: Option<TlsOptions>,
     user: Option<String>,
     password: Option<String>,
     connect_timeout: Duration,
@@ -60,6 +64,8 @@ impl ConnectOptions {
         };
         Self {
             addr,
+            #[cfg(feature = "tls")]
+            tls: None,
             user: None,
             password: None,
             connect_timeout: Duration::from_secs(5),
@@ -112,6 +118,16 @@ impl ConnectOptions {
     #[must_use]
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
+        self
+    }
+
+    /// Require TLS on the initial connection and every reconnect.
+    ///
+    /// The certificate name can differ from the TCP address.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn tls(mut self, options: TlsOptions) -> Self {
+        self.tls = Some(options);
         self
     }
 
@@ -263,7 +279,10 @@ impl FromStr for ConnectOptions {
 impl fmt::Debug for ConnectOptions {
     /// Never prints the password.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConnectOptions")
+        let mut debug = f.debug_struct("ConnectOptions");
+        #[cfg(feature = "tls")]
+        debug.field("tls", &self.tls.is_some());
+        debug
             .field("addr", &self.addr)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))

@@ -1,7 +1,7 @@
 //! The task that owns the socket.
 //!
 //! Every [`Client`](crate::Client) is a handle onto one of these. The task
-//! owns the two halves of the socket independently: commands are serialised
+//! owns both directions of the socket: commands are serialised
 //! into a write buffer and flushed in batches, while replies are read as
 //! they arrive — a slow writer never blocks a reader. Requests are matched
 //! to replies by `sync`, events are fanned out to watchers, and when the
@@ -14,17 +14,19 @@ use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_sink::Sink;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::{Decoder, Framed};
+#[cfg(feature = "tls")]
+use tokio_util::either::Either;
 use tracing::debug;
 
 use crate::auth;
@@ -38,7 +40,7 @@ mod handle;
 pub(crate) use handle::{Handle, PushStream, Subscription};
 
 /// Stop reading commands while this many bytes are buffered for the socket.
-const HIGH_WATER: usize = 1024 * 1024;
+pub(crate) const HIGH_WATER: usize = 1024 * 1024;
 
 /// Extra commands drained from the channel after the first, per select turn.
 const BATCH: usize = 256;
@@ -91,36 +93,81 @@ impl Hasher for SyncHasher {
 
 type PendingMap = HashMap<u64, handle::Pending, BuildHasherDefault<SyncHasher>>;
 
-/// The two halves of one socket, each behind its own `Framed*` so writes
-/// never have to wait on reads.
-struct Link {
-    reader: FramedRead<OwnedReadHalf, Codec>,
-    writer: FramedWrite<OwnedWriteHalf, Codec>,
+#[cfg(not(feature = "tls"))]
+type Socket = TcpStream;
+// Keep plain TCP inline without sizing the driver future for a TLS session.
+#[cfg(feature = "tls")]
+type Socket = Either<TcpStream, Box<tokio_rustls::client::TlsStream<TcpStream>>>;
+
+async fn open_socket(options: &ConnectOptions) -> Result<Socket> {
+    let stream = TcpStream::connect(options.addr()).await?;
+    stream.set_nodelay(options.nodelay())?;
+    #[cfg(feature = "tls")]
+    let stream = match &options.tls {
+        Some(tls) => Either::Right(Box::new(tls.connect(stream).await?)),
+        None => Either::Left(stream),
+    };
+    Ok(stream)
 }
 
-/// `Framed*` is a `Sink`/`Stream`, but the ergonomic `.send()`/`.next()` live
-/// on `futures_util`'s extension traits. These helpers drive the inherent
-/// `poll_*` methods through `poll_fn` instead, so the crate needs only the
-/// two trait definitions and not the whole `futures_util` toolbox. `Link`'s
-/// halves are `Unpin`, so `Pin::new` over a mutable borrow is sound.
-///
-/// Buffer `packet` into the writer; a flush turns the whole batch into one
-/// write syscall.
-fn enqueue(link: &mut Link, packet: Bytes) -> Result<()> {
-    Pin::new(&mut link.writer).start_send(packet)
+/// A single actor polls both directions, so the transport needs no split or lock.
+struct Link<S = Socket> {
+    framed: Framed<S, Codec>,
+    // A buffered transport can still owe a flush after taking all framed bytes.
+    flush_pending: bool,
 }
 
-/// Send one packet and flush it, exactly as `SinkExt::send` would. Used on
-/// the handshake path, where pipelining is not wanted.
+impl<S: AsyncRead + AsyncWrite + Unpin> Link<S> {
+    fn new(socket: S, max_packet: usize) -> Self {
+        Self { framed: Framed::new(socket, Codec::new(max_packet)), flush_pending: false }
+    }
+
+    fn buffered(&self) -> usize {
+        self.framed.write_buffer().len()
+    }
+
+    fn enqueue(&mut self, packet: Bytes) -> Result<()> {
+        Pin::new(&mut self.framed).start_send(packet)?;
+        self.flush_pending = true;
+        Ok(())
+    }
+
+    /// Drive both directions even if one is blocked. A flush alone must wake the
+    /// driver to reopen admission after watch replay or reaching the high water mark.
+    async fn next_io(&mut self) -> Result<Option<Response>> {
+        poll_fn(|cx| {
+            let mut framed = Pin::new(&mut self.framed);
+            let flushed = self.flush_pending && framed.as_mut().poll_flush(cx)?.is_ready();
+            if flushed {
+                self.flush_pending = false;
+            }
+            match framed.poll_next(cx) {
+                Poll::Ready(packet) => Poll::Ready(packet.ok_or(Error::Closed)?.map(Some)),
+                Poll::Pending if flushed => Poll::Ready(Ok(None)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    // A failed write cannot invalidate complete replies already read from the peer.
+    fn buffered_reply(&mut self) -> Result<Option<Response>> {
+        let mut bytes = std::mem::take(self.framed.read_buffer_mut());
+        let result = self.framed.codec_mut().decode(&mut bytes);
+        *self.framed.read_buffer_mut() = bytes;
+        result
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        poll_fn(|cx| Pin::new(&mut self.framed).poll_close(cx)).await
+    }
+}
+
+/// Handshake packets are flushed in order before awaiting replies.
 async fn send(link: &mut Link, packet: Bytes) -> Result<()> {
-    poll_fn(|cx| Pin::new(&mut link.writer).poll_ready(cx)).await?;
-    enqueue(link, packet)?;
-    poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)).await
-}
-
-/// Await the next packet, exactly as `StreamExt::next` would.
-async fn recv(link: &mut Link) -> Option<Result<Response>> {
-    poll_fn(|cx| Pin::new(&mut link.reader).poll_next(cx)).await
+    poll_fn(|cx| Pin::new(&mut link.framed).poll_ready(cx)).await?;
+    Pin::new(&mut link.framed).start_send(packet)?;
+    poll_fn(|cx| Pin::new(&mut link.framed).poll_flush(cx)).await
 }
 
 fn watch_packet(ty: u64, key: &str) -> Result<Bytes> {
@@ -137,11 +184,17 @@ async fn handshake(options: &ConnectOptions) -> Result<(Link, Negotiated)> {
 const SCRAMBLE_LEN: u32 = 20;
 
 async fn handshake_inner(options: &ConnectOptions) -> Result<(Link, Negotiated)> {
-    let mut stream = TcpStream::connect(options.addr()).await?;
-    stream.set_nodelay(options.nodelay())?;
+    let mut socket = open_socket(options).await?;
 
     let mut greeting = [0u8; 128];
-    stream.read_exact(&mut greeting).await?;
+    let read = socket.read_exact(&mut greeting).await;
+    // TLS 1.3 can report a rejected client certificate on the first read.
+    #[cfg(feature = "tls")]
+    let read = match &socket {
+        Either::Right(_) => read.map_err(crate::tls::handshake_error),
+        Either::Left(_) => read.map_err(Error::Io),
+    };
+    read?;
     let banner = String::from_utf8_lossy(&greeting[..64]);
     let banner = banner.trim_end_matches(['\0', '\n']);
     let server_version = banner
@@ -151,11 +204,7 @@ async fn handshake_inner(options: &ConnectOptions) -> Result<(Link, Negotiated)>
         .to_owned();
     let salt_line = &greeting[64..128];
 
-    let (read, write) = stream.into_split();
-    let mut link = Link {
-        reader: FramedRead::new(read, Codec::new(options.max_packet())),
-        writer: FramedWrite::new(write, Codec::new(options.max_packet())),
-    };
+    let mut link = Link::new(socket, options.max_packet());
 
     // Early 2.10 rejects unknown ID keys, including AUTH_TYPE. Negotiate
     // only VERSION and FEATURES, like net.box. AUTH carries its own method.
@@ -224,11 +273,7 @@ async fn handshake_inner(options: &ConnectOptions) -> Result<(Link, Negotiated)>
 }
 
 async fn next_reply(link: &mut Link) -> Result<Response> {
-    match recv(link).await {
-        Some(Ok(response)) => Ok(response),
-        Some(Err(err)) => Err(err),
-        None => Err(Error::Closed),
-    }
+    poll_fn(|cx| Pin::new(&mut link.framed).poll_next(cx)).await.ok_or(Error::Closed)?
 }
 
 fn parse_id(reply: &Response, server_version: String) -> Result<Negotiated> {
@@ -250,4 +295,60 @@ fn parse_id(reply: &Response, server_version: String) -> Result<Negotiated> {
         }
     }
     Ok(Negotiated { server_version, protocol_version, features: known })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, BufWriter, duplex};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn write_failure_preserves_complete_read_ahead() {
+        let (socket, mut peer) = duplex(64);
+        let mut link = Link::new(socket, 1024);
+        peer.write_all(&[6, 0x82, 0, 0, 1, 1, 0x80, 6, 0x82, 0, 0, 1, 2, 0x80]).await.unwrap();
+        drop(peer);
+        assert_eq!(link.next_io().await.unwrap().unwrap().sync, 1);
+        link.enqueue(Request::new(request::PING, 3, None).finish().unwrap()).unwrap();
+        assert!(matches!(link.next_io().await, Err(Error::Io(_))));
+        assert_eq!(link.buffered_reply().unwrap().unwrap().sync, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_during_blocked_flush_does_not_strand_the_next_request() {
+        timeout(Duration::from_secs(1), async {
+            // BufWriter takes the whole request but only one byte fits on the wire.
+            let (socket, mut peer) = duplex(1);
+            let mut link = Link::new(BufWriter::new(socket), 1024);
+            let ping = Request::new(request::PING, 2, None).finish().unwrap();
+            link.enqueue(ping.clone()).unwrap();
+            let reply = |sync| [6, 0x82, key::REQUEST_TYPE, 0, key::SYNC, sync, 0x80];
+            let (first, ()) = tokio::join!(link.next_io(), async {
+                peer.write_all(&reply(1)).await.unwrap();
+            });
+            assert_eq!(first.unwrap().unwrap().sync, 1);
+            assert_eq!(link.buffered(), 0);
+
+            // No new enqueue or close to force the missing flush.
+            let (second, ()) = tokio::join!(
+                async {
+                    loop {
+                        if let Some(response) = link.next_io().await.unwrap() {
+                            break response;
+                        }
+                    }
+                },
+                async {
+                    let mut bytes = vec![0; ping.len()];
+                    peer.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(bytes, ping);
+                    peer.write_all(&reply(2)).await.unwrap();
+                }
+            );
+            assert_eq!(second.sync, 2);
+        })
+        .await
+        .expect("buffered request was not flushed");
+    }
 }

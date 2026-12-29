@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Enable the `tls` feature and set `ConnectOptions::tls` to verify the server
+  against a PEM CA bundle and optionally authenticate with a client certificate.
+  Reconnects use the same TLS settings. Plain TCP remains the default.
+
 ## [0.6.0] — 2026-12-26
 
 ### Added

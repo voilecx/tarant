@@ -73,6 +73,8 @@ mod iproto;
 mod msgpack;
 mod options;
 pub mod sql;
+#[cfg(feature = "tls")]
+mod tls;
 mod tuple;
 pub mod types;
 mod update;
@@ -85,6 +87,8 @@ pub use client::{
 pub use error::{Error, ErrorCode, Result, ServerError};
 pub use iproto::{Feature, Isolation, Iter};
 pub use options::{ConnectOptions, DEFAULT_PORT, Reconnect};
+#[cfg(feature = "tls")]
+pub use tls::TlsOptions;
 pub use tuple::{Args, Key, NamedArg};
 pub use types::{Datetime, Decimal, Interval, Uuid};
 pub use update::{FieldRef, Update};

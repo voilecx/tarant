@@ -64,7 +64,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
       - uses: Swatinem/rust-cache@v2
       # Every feature but `time`, whose patched release needs Rust 1.88.
-      - run: cargo check --locked --features uuid,rust_decimal,chrono,jiff
+      - run: cargo check --locked --features uuid,rust_decimal,chrono,jiff,tls
+      - name: Check minimum TLS APIs
+        run: |
+          cargo update -p tokio-rustls --precise 0.26.4
+          cargo check --locked --features tls
       - name: Check minimum conversion APIs
         run: |
           cargo update -p chrono --precise 0.4.31

@@ -42,8 +42,8 @@ struct Frame {
 }
 
 /// The server end of one accepted socket.
-struct Conn {
-    stream: TcpStream,
+struct Conn<S = TcpStream> {
+    stream: S,
     shutdown_announced: bool,
 }
 
@@ -82,7 +82,15 @@ fn event_body(key: &str, data: Value) -> Vec<u8> {
     body
 }
 
-impl Conn {
+fn is_shutdown_watch(frame: &Frame) -> bool {
+    frame
+        .body
+        .as_map()
+        .and_then(|map| map.iter().find(|(k, _)| k.as_u64() == Some(0x57)).map(|(_, v)| v.as_str()))
+        == Some(Some("box.shutdown"))
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Conn<S> {
     /// The 128-byte greeting: version line padded to 64, salt line to 64.
     async fn write_greeting(&mut self) {
         let mut greeting = Vec::with_capacity(128);
@@ -93,6 +101,7 @@ impl Conn {
         greeting.extend_from_slice(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
         greeting.resize(128, b' ');
         self.stream.write_all(&greeting).await.expect("greeting write");
+        self.stream.flush().await.unwrap();
     }
 
     /// Read one raw frame; `None` on a clean EOF.
@@ -130,7 +139,7 @@ impl Conn {
     async fn next(&mut self) -> Option<Frame> {
         loop {
             let frame = self.read_frame().await?;
-            if frame.ty == ty::WATCH && Self::is_shutdown_watch(&frame) {
+            if frame.ty == ty::WATCH && is_shutdown_watch(&frame) {
                 if !self.shutdown_announced {
                     self.shutdown_announced = true;
                     self.event("box.shutdown", Value::from(false)).await;
@@ -156,6 +165,7 @@ impl Conn {
 
     async fn write_frame(&mut self, ty: u64, sync: u64, body: &[u8]) {
         self.stream.write_all(&encode_frame(ty, sync, body)).await.expect("frame write");
+        self.stream.flush().await.unwrap();
     }
 
     async fn ok(&mut self, sync: u64) {
@@ -192,12 +202,6 @@ impl Conn {
         )
         .expect("id body encodes");
         self.write_frame(0x00, frame.sync, &body).await;
-    }
-
-    fn is_shutdown_watch(frame: &Frame) -> bool {
-        frame.body.as_map().and_then(|map| {
-            map.iter().find(|(k, _)| k.as_u64() == Some(0x57)).map(|(_, v)| v.as_str())
-        }) == Some(Some("box.shutdown"))
     }
 
     /// `true` once the peer closes the socket (read hits EOF).
@@ -424,7 +428,7 @@ async fn silent_replacement_gets_its_own_keepalive_probe() {
                 conn.ok(frame.sync).await;
                 break;
             }
-            assert!(Conn::is_shutdown_watch(&frame));
+            assert!(is_shutdown_watch(&frame));
         }
     })
     .await
@@ -724,11 +728,11 @@ async fn graceful_shutdown_reconnects() {
 
         let subscription = conn.read_frame().await.unwrap();
         assert_eq!(subscription.ty, ty::WATCH);
-        assert!(Conn::is_shutdown_watch(&subscription));
+        assert!(is_shutdown_watch(&subscription));
         conn.event("box.shutdown", Value::from(false)).await;
         let ack = conn.read_frame().await.unwrap();
         assert_eq!(ack.ty, ty::WATCH);
-        assert!(Conn::is_shutdown_watch(&ack));
+        assert!(is_shutdown_watch(&ack));
         conn.event("box.shutdown", Value::from(true)).await;
         assert!(conn.closed(Duration::from_secs(2)).await, "client must close the socket");
 
@@ -881,7 +885,7 @@ async fn close_interrupts_a_stalled_writer_and_redial() {
             async move { client.eval::<()>("return ...", "x".repeat(12 * 1024 * 1024)).await }
         });
         let watch = conn.read_frame().await.unwrap();
-        assert!(Conn::is_shutdown_watch(&watch));
+        assert!(is_shutdown_watch(&watch));
         let mut prefix = [0; 5];
         conn.stream.read_exact(&mut prefix).await.unwrap();
         assert!(u32::from_be_bytes(prefix[1..].try_into().unwrap()) > 1024 * 1024);
@@ -910,7 +914,7 @@ async fn stale_statement_is_prepared_before_execution_on_replacement() {
         drop(conn);
         let mut conn = accept_ready(&server).await;
         let watch = conn.read_frame().await.unwrap();
-        assert!(Conn::is_shutdown_watch(&watch));
+        assert!(is_shutdown_watch(&watch));
         let (rows, ()) = tokio::join!(statement.query::<(u8,)>(()), async {
             let prepare = conn.next().await.unwrap();
             assert_eq!(prepare.ty, ty::PREPARE);
@@ -963,4 +967,361 @@ async fn pipelined_requests_route_reversed_replies_by_sync() {
     })
     .await
     .expect("test timed out");
+}
+
+#[cfg(feature = "tls")]
+mod tls {
+    use std::sync::Arc;
+
+    use tarant::TlsOptions;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use tokio_rustls::rustls::version::{TLS12, TLS13};
+    use tokio_rustls::rustls::{
+        RootCertStore, ServerConfig, SupportedProtocolVersion, server::WebPkiClientVerifier,
+    };
+    use tokio_rustls::server::TlsStream;
+
+    use super::{
+        Client, Conn, Duration, Error, FakeServer, LIMIT, TcpStream, reconnecting, timeout, ty,
+    };
+
+    fn acceptor(require_client: bool) -> TlsAcceptor {
+        acceptor_with_versions(require_client, &[&TLS13, &TLS12])
+    }
+
+    fn acceptor_with_versions(
+        require_client: bool,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> TlsAcceptor {
+        let cert = CertificateDer::from_pem_slice(SERVER_CERT).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(SERVER_KEY).unwrap();
+        let config = ServerConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(versions)
+            .unwrap();
+        let builder = if require_client {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from_pem_slice(CLIENT_CA).unwrap()).unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                roots.into(),
+                default_provider().into(),
+            )
+            .build()
+            .unwrap();
+            config.with_client_cert_verifier(verifier)
+        } else {
+            config.with_no_client_auth()
+        };
+        let config = builder.with_single_cert(vec![cert], key).unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn accept(server: &FakeServer, tls: &TlsAcceptor) -> Conn<TlsStream<TcpStream>> {
+        let stream = tls.accept(server.accept_raw().await.stream).await.unwrap();
+        let mut conn = Conn { stream, shutdown_announced: false };
+        conn.write_greeting().await;
+        conn.handshake().await;
+        conn
+    }
+
+    #[test]
+    fn rejects_invalid_tls_inputs() {
+        assert!(TlsOptions::new("bad name", CA_CERT).is_err());
+        assert!(TlsOptions::new("localhost", b"").is_err());
+        assert!(TlsOptions::new("localhost", b"invalid").is_err());
+        for (chain, key) in
+            [(CLIENT_CERT, SERVER_KEY), (CLIENT_CERT, &b""[..]), (&b""[..], CLIENT_KEY)]
+        {
+            assert!(TlsOptions::with_client_auth("localhost", CA_CERT, chain, key).is_err());
+        }
+    }
+
+    #[test]
+    fn tls_diagnostics_preserve_causes_without_printing_credentials() {
+        use std::error::Error as _;
+
+        let options =
+            TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, CLIENT_KEY).unwrap();
+        let debug = format!("{options:?}");
+        assert!(debug.contains("localhost"));
+        assert!(!debug.contains("connector"));
+        assert!(!debug.contains("PRIVATE KEY"));
+
+        let mismatch = TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, SERVER_KEY)
+            .unwrap_err();
+        assert!(!mismatch.is_transient());
+        assert!(matches!(
+            mismatch.source().unwrap().downcast_ref::<tokio_rustls::rustls::Error>(),
+            Some(tokio_rustls::rustls::Error::InconsistentKeys(_))
+        ));
+
+        let malformed = b"-----BEGIN PRIVATE KEY-----secret";
+        let error =
+            TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, malformed).unwrap_err();
+        let cause = error.source().unwrap();
+        let diagnostic = format!("{error:?} {error} {cause:?} {cause}");
+        assert!(diagnostic.contains("client key PEM"));
+        assert!(!diagnostic.contains("secret"));
+        assert!(!diagnostic.contains("115, 101, 99, 114, 101, 116"));
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_requires_a_client_certificate() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let tls = acceptor_with_versions(true, &[&TLS13]);
+            let options = server.options().tls(TlsOptions::new("localhost", CA_CERT).unwrap());
+            let (client, handshake) = tokio::join!(Client::with_options(options), async {
+                tls.accept(server.accept_raw().await.stream).await
+            });
+            assert!(handshake.is_err());
+            let Err(error) = client else { panic!("missing client certificate accepted") };
+            assert!(matches!(error, Error::Tls { .. }), "{error:?}");
+            assert!(!error.is_transient());
+
+            let identity =
+                TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, CLIENT_KEY)
+                    .unwrap();
+            let options = server.options().tls(identity);
+            let (client, conn) = tokio::join!(Client::with_options(options), accept(&server, &tls));
+            let _client = client.unwrap();
+            let peer = conn.stream.get_ref().1.peer_certificates().unwrap();
+            assert_eq!(peer[0], CertificateDer::from_pem_slice(CLIENT_CERT).unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ping_before_and_after_tls_reconnect() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let tls = acceptor(false);
+            let options = reconnecting(&server).tls(TlsOptions::new("localhost", CA_CERT).unwrap());
+            let (client, mut conn) =
+                tokio::join!(Client::with_options(options), accept(&server, &tls));
+            let client = client.unwrap();
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    drop(conn);
+                    conn = accept(&server, &tls).await;
+                }
+                let (ping, ()) = tokio::join!(client.ping(), async {
+                    let frame = conn.next().await.unwrap();
+                    assert_eq!(frame.ty, ty::PING);
+                    conn.ok(frame.sync).await;
+                });
+                ping.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_name_and_untrusted_ca() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let tls = acceptor(false);
+            for (name, roots) in [("wrong.invalid", CA_CERT), ("localhost", CLIENT_CA)] {
+                let options = server.options().tls(TlsOptions::new(name, roots).unwrap());
+                let (client, handshake) = tokio::join!(Client::with_options(options), async {
+                    tls.accept(server.accept_raw().await.stream).await
+                });
+                assert!(handshake.is_err());
+                let Err(error @ Error::Tls { .. }) = client else {
+                    panic!("expected TLS rejection")
+                };
+                assert!(!error.is_transient());
+                assert!(std::error::Error::source(&error).is_some());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_includes_tls_handshake() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let limit = Duration::from_millis(250);
+            let options = server
+                .options()
+                .connect_timeout(limit)
+                .tls(TlsOptions::new("localhost", CA_CERT).unwrap());
+            let (result, _silent_peer) =
+                tokio::join!(Client::with_options(options), server.accept_raw());
+            assert!(matches!(result, Err(Error::Timeout(d)) if d == limit));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_rejects_a_plaintext_greeting() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let options = server.options().tls(TlsOptions::new("localhost", CA_CERT).unwrap());
+            let (result, _peer) = tokio::join!(Client::with_options(options), async {
+                let mut conn = server.accept_raw().await;
+                conn.write_greeting().await;
+                conn
+            });
+            assert!(matches!(result, Err(Error::Tls { .. })));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn uses_the_second_ca_in_a_bundle_and_sends_the_configured_name() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let tls = acceptor(false);
+            // The socket connects to 127.0.0.1, but the certificate names localhost.
+            let bundle = [CLIENT_CA, CA_CERT].concat();
+            let options = server.options().tls(TlsOptions::new("localhost", &bundle).unwrap());
+            let (client, conn) = tokio::join!(Client::with_options(options), accept(&server, &tls));
+            let _client = client.unwrap();
+            assert_eq!(conn.stream.get_ref().1.server_name(), Some("localhost"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_reauthenticates_on_reconnect() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let identity =
+                TlsOptions::with_client_auth("localhost", CA_CERT, CLIENT_CERT, CLIENT_KEY)
+                    .unwrap();
+            let options = reconnecting(&server).tls(identity);
+            let tls = acceptor(true);
+            let (client, conn) = tokio::join!(Client::with_options(options), accept(&server, &tls));
+            let client = client.unwrap();
+            let generation = client.schema_token().generation;
+            drop(conn);
+
+            // A fresh server configuration prevents session resumption.
+            let replacement = acceptor(true);
+            let mut conn = accept(&server, &replacement).await;
+            let peer = conn.stream.get_ref().1.peer_certificates().unwrap();
+            assert_eq!(peer[0], CertificateDer::from_pem_slice(CLIENT_CERT).unwrap());
+            let (ping, ()) = tokio::join!(client.ping(), async {
+                let frame = conn.next().await.unwrap();
+                assert_eq!(frame.ty, ty::PING);
+                conn.ok(frame.sync).await;
+            });
+            ping.unwrap();
+            assert!(client.schema_token().generation > generation);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_round_trip_on_each_tls_version() {
+        timeout(LIMIT, async {
+            let server = FakeServer::new().await;
+            let payload = "abc".repeat(1024 * 1024);
+            for version in [&TLS12, &TLS13] {
+                let tls = acceptor_with_versions(false, &[version]);
+                let options = server.options().tls(TlsOptions::new("localhost", CA_CERT).unwrap());
+                let (client, mut conn) =
+                    tokio::join!(Client::with_options(options), accept(&server, &tls));
+                let client = client.unwrap();
+                assert_eq!(conn.stream.get_ref().1.protocol_version(), Some(version.version));
+                let (reply, ()) =
+                    tokio::join!(client.eval::<(String,)>("return ...", (&payload,)), async {
+                        let frame = conn.next().await.unwrap();
+                        assert_eq!(frame.ty, ty::EVAL);
+                        // Echo IPROTO_TUPLE as IPROTO_DATA.
+                        let (_, args) = frame
+                            .body
+                            .as_map()
+                            .unwrap()
+                            .iter()
+                            .find(|(k, _)| k.as_u64() == Some(0x21))
+                            .unwrap();
+                        let mut body = vec![0x81, 0x30];
+                        rmpv::encode::write_value(&mut body, args).unwrap();
+                        conn.write_frame(0, frame.sync, &body).await;
+                    });
+                assert_eq!(reply.unwrap().0, payload);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // Test-only credentials for localhost. The CA private key was discarded.
+    const CA_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----
+MIIBnTCCAUKgAwIBAgIUN3eX6mqJpwXrQmnxiN+tvMSJoUIwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOdGFyYW50IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjA1
+MDAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDnRhcmFudCB0ZXN0IENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEEh90fWLaLMAKUVRQ93Vy2N110yVCs0pCOo6ksrJO
+JdIiz8TBNId2KKUDSBymwE6kHmeef14+q4Lnb+y0s+7XEKNmMGQwEgYDVR0TAQH/
+BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFC9EwbSK8BSXb0np
+El7ABNsDsPDyMB8GA1UdIwQYMBaAFC9EwbSK8BSXb0npEl7ABNsDsPDyMAoGCCqG
+SM49BAMCA0kAMEYCIQCYCziymwpYP8QlMuU1/1RGnJein0rxeXAhTpwcyO2ylgIh
+AOR3L3EFpTc3JZ+feoCm9sdbHLGlD0ay3CwMDymO1m5o
+-----END CERTIFICATE-----
+";
+
+    const SERVER_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----
+MIIBvjCCAWSgAwIBAgIUQPjGMpIubH8W/8/ioxslKNzfsu0wCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOdGFyYW50IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjA1
+MDAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABOj1f2gt4RkeLPrHdr8i1TGQQ9quVIgEQ0XCX+kj1qrPB5V6
+luONWaQCDWsQETgag8ppBKXRdHgGaHZ8TBoRXv+jgYwwgYkwDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwHQYDVR0OBBYEFPQ7AyPo9Gp/dNBlpAMfgkAdDt0D
+MB8GA1UdIwQYMBaAFC9EwbSK8BSXb0npEl7ABNsDsPDyMBQGA1UdEQQNMAuCCWxv
+Y2FsaG9zdDATBgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNIADBFAiEA
+s6IacVdAOLCKWzGYUH7iZSztUBUGqEJmI0eHaKGfaGgCIDMwmQeMbHKrnxcMHXW0
+rqvuBR23ETE/7hURhbcVlyw1
+-----END CERTIFICATE-----
+";
+
+    const SERVER_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCN7Q9NWI6Bdk46bW
+yATeIPceBStmkPbNTRKo7Iv6I6+hRANCAATo9X9oLeEZHiz6x3a/ItUxkEParlSI
+BENFwl/pI9aqzweVepbjjVmkAg1rEBE4GoPKaQSl0XR4Bmh2fEwaEV7/
+-----END PRIVATE KEY-----
+";
+
+    const CLIENT_CA: &[u8] = b"-----BEGIN CERTIFICATE-----
+MIIBqjCCAVCgAwIBAgIUU5ZLiEmZLGCJvZPsHYfe+/rzhEgwCgYIKoZIzj0EAwIw
+IDEeMBwGA1UEAwwVdGFyYW50IGNsaWVudCB0ZXN0IENBMCAXDTIwMDEwMTAwMDAw
+MFoYDzIwNTAwMTAxMDAwMDAwWjAgMR4wHAYDVQQDDBV0YXJhbnQgY2xpZW50IHRl
+c3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARM+SNTSCAscgPf8maKvk3U
+asSXIm1/xcdDOzBfwKuUMdSXxCK8u5TIooiyRQZx9G39UIndWr5POkp+OWez7Wgr
+o2YwZDASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4E
+FgQUvjh2umkwZ+y/7jx6pqWyybN6aF8wHwYDVR0jBBgwFoAUvjh2umkwZ+y/7jx6
+pqWyybN6aF8wCgYIKoZIzj0EAwIDSAAwRQIgBgkG5pTo3ApSz2SHWf0L+Oo2RVG9
+aubeu4gcI4wzFYICIQDXwRZfHd32WoOKEgE9sJSN0UL4Kw4KO+0NgesUK47DCw==
+-----END CERTIFICATE-----
+";
+
+    const CLIENT_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----
+MIIBtTCCAVygAwIBAgIUCSPBkj8jauNCbAhyH6S4dFwCQ1swCgYIKoZIzj0EAwIw
+IDEeMBwGA1UEAwwVdGFyYW50IGNsaWVudCB0ZXN0IENBMCAXDTIwMDEwMTAwMDAw
+MFoYDzIwNTAwMTAxMDAwMDAwWjAdMRswGQYDVQQDDBJ0YXJhbnQgdGVzdCBjbGll
+bnQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASrP41D4pbjXd/LQid8aOrMuEg0
+QqXpzVk+AQFG/hpyQRbE5Cu+piuKe+kh6FNa2f6cG2wxXDmFJIcs2Ok6VUJUo3Uw
+czAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHQ4EFgQUGTqhAJ0P
+8NS6IJR3m7lzJ8K+M/UwHwYDVR0jBBgwFoAUvjh2umkwZ+y/7jx6pqWyybN6aF8w
+EwYDVR0lBAwwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDRwAwRAIgUPiIVn9V6TZS
+MILRd1JANouBDms9mFKGGbVLhWNgnRECICjwldjoQ8UAfc1E3TbwEwm5X1FkXPXO
+/Lg9z34Lin2O
+-----END CERTIFICATE-----
+";
+
+    const CLIENT_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgRP+fYFPVSPUjps7m
+SbLLokIDK2Q9PvgVYf3e4YH/XpyhRANCAASrP41D4pbjXd/LQid8aOrMuEg0QqXp
+zVk+AQFG/hpyQRbE5Cu+piuKe+kh6FNa2f6cG2wxXDmFJIcs2Ok6VUJU
+-----END PRIVATE KEY-----
+";
 }

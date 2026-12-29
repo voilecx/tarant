@@ -293,6 +293,51 @@ for transport, and use a server wrapper calling `queue.identify(tostring(bin))`
 when sending it back as `Value::Binary`. Direct binary arguments normally
 arrive as `varbinary`, not the string required by `uuid.frombin`.
 
+## TLS
+
+Enable the `tls` Cargo feature and pass `TlsOptions` to `ConnectOptions::tls`.
+Connections use plain TCP until you call this method. Once configured, every
+connection, including a reconnect, must complete TLS before the Tarantool
+greeting. A failed handshake never falls back to plain TCP.
+
+Use the DNS name or IP address on the server certificate, without a port.
+For example, you can connect to an IP address while verifying `db.internal`.
+The client trusts only the CA certificates in the supplied PEM bundle.
+
+```rust,no_run
+# #[cfg(feature = "tls")]
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+use tarant::{Client, ConnectOptions, TlsOptions};
+
+let ca = std::fs::read("ca.pem")?;
+let tls = TlsOptions::new("db.internal", &ca)?;
+let options = ConnectOptions::new("192.0.2.10:3301").tls(tls);
+let client = Client::with_options(options).await?;
+client.ping().await?;
+# Ok(())
+# }
+```
+
+For mutual TLS, replace the `TlsOptions::new` line with the following.
+Put the client certificate first in the PEM chain, followed by any
+intermediates. The private key must be unencrypted PEM.
+
+```rust,no_run
+# #[cfg(feature = "tls")]
+# fn example(ca: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+# use tarant::TlsOptions;
+let chain = std::fs::read("client-chain.pem")?;
+let key = std::fs::read("client-key.pem")?;
+let tls = TlsOptions::with_client_auth("db.internal", &ca, &chain, &key)?;
+# Ok(())
+# }
+```
+
+The connect timeout includes TLS negotiation. Tarantool user credentials
+are configured separately with `ConnectOptions::user` and `password`.
+TLS handshake rejections return `Error::Tls` rather than a transient socket
+error. Inspect `std::error::Error::source` for the underlying cause.
+
 ## Timeouts and keepalive
 
 `ConnectOptions::request_timeout` includes waiting for admission, the reply,
@@ -331,6 +376,7 @@ release that fixed RUSTSEC-2026-0009 — requires.
 
 | Flag | Effect |
 |---|---|
+| `tls` | TLS 1.2 and 1.3 with optional client certificates via rustls and AWS-LC |
 | `uuid` | convert to and from [`uuid::Uuid`] |
 | `rust_decimal` | convert to and from [`rust_decimal::Decimal`] |
 | `time` | convert `Datetime` to and from [`time::OffsetDateTime`] |

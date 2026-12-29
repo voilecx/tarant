@@ -26,6 +26,17 @@ pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// TLS configuration or peer verification failed, not a socket failure.
+    #[cfg(feature = "tls")]
+    #[error("TLS {context}: {source}")]
+    Tls {
+        /// Which part of the configuration or handshake failed.
+        context: &'static str,
+        /// The underlying error, without the supplied PEM data.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     /// The server rejected the request. Inspect [`ServerError::code`].
     ///
     /// Boxed so that `Result<T, Error>` stays small: a rejection carries a

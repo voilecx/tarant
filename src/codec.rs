@@ -102,9 +102,18 @@ impl Encoder<Bytes> for Codec {
     type Error = Error;
 
     fn encode(&mut self, packet: Bytes, dst: &mut BytesMut) -> Result<()> {
-        // `Request::finish` already produced the whole frame, length prefix
-        // included; sending is a plain append into the write buffer.
-        dst.extend_from_slice(&packet);
+        // Take over a large, uniquely owned frame rather than growing a second
+        // buffer to copy it. Never displace earlier requests in the batch.
+        if dst.is_empty()
+            && (packet.len() >= crate::connection::HIGH_WATER || !dst.try_reclaim(packet.len()))
+        {
+            match packet.try_into_mut() {
+                Ok(frame) => *dst = frame,
+                Err(shared) => dst.extend_from_slice(&shared),
+            }
+        } else {
+            dst.extend_from_slice(&packet);
+        }
         Ok(())
     }
 }
@@ -819,6 +828,20 @@ mod tests {
         let rows: Vec<(u64, String)> = response.data().unwrap();
         assert_eq!(rows, vec![(1, "AAA".to_owned())]);
         assert!(framed.is_empty());
+    }
+
+    #[test]
+    fn large_frames_preserve_shared_data_and_batch_order() {
+        let mut codec = Codec::new(DEFAULT_MAX_PACKET);
+        let mut buf = BytesMut::new();
+        let large = Bytes::from(vec![7; 16 * 1024]);
+        codec.encode(large.clone(), &mut buf).unwrap();
+        assert_eq!(buf, large);
+        buf.advance(buf.len());
+        codec.encode(Bytes::from_static(b"first"), &mut buf).unwrap();
+        codec.encode(large, &mut buf).unwrap();
+        assert_eq!(&buf[..5], b"first");
+        assert_eq!(buf[5..], [7; 16 * 1024]);
     }
 
     #[test]

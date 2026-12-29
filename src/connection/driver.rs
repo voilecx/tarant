@@ -2,24 +2,20 @@
 //! very same FIFO feeds a live link and buffers work during reconnect.
 
 use std::collections::HashMap;
-use std::future::{pending, poll_fn};
+use std::future::pending;
 use std::hash::{BuildHasher, RandomState};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_core::Stream;
-use futures_sink::Sink;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{info, warn};
 
 use super::handle::{Cleanup, Command, Event, SessionInfo, Shared, Subscription};
 use super::{
-    BATCH, CLOSE_DRAIN, HIGH_WATER, Link, PendingMap, enqueue, feature_bits, handshake,
-    watch_packet,
+    BATCH, CLOSE_DRAIN, HIGH_WATER, Link, PendingMap, feature_bits, handshake, watch_packet,
 };
 use crate::codec::{Kind, Request, Response};
 use crate::iproto::request;
@@ -82,6 +78,14 @@ impl Driver {
     async fn drive(&mut self, mut link: Link) {
         loop {
             let outcome = self.connected(&mut link).await;
+            if matches!(outcome, Err(Error::Io(_))) {
+                while !self.pending.is_empty() {
+                    let Ok(Some(reply)) = link.buffered_reply() else { break };
+                    if self.receive(&mut link, reply).is_err() {
+                        break;
+                    }
+                }
+            }
             drop(link);
             self.pending.clear(); // Closing the oneshots maps to Error::Closed.
             self.next_push_expiry = None;
@@ -122,18 +126,13 @@ impl Driver {
             if self.shared.slots.is_closed() {
                 return self.drain(link).await;
             }
-            while link.writer.write_buffer().len() < HIGH_WATER {
+            while link.buffered() < HIGH_WATER {
                 let Some(key) = replay.pop() else { break };
                 if self.watchers.contains_key(&key) {
-                    enqueue(link, watch_packet(request::WATCH, &key)?)?;
+                    link.enqueue(watch_packet(request::WATCH, &key)?)?;
                 }
             }
-            let flush = !link.writer.write_buffer().is_empty();
-            if !flush && replay.is_empty() {
-                replay_deadline = None;
-            }
-            let writable =
-                link.writer.write_buffer().len() < HIGH_WATER && replay_deadline.is_none();
+            let writable = link.buffered() < HIGH_WATER && replay_deadline.is_none();
             tokio::select! {
                 () = closing(&mut self.close) => return self.drain(link).await,
                 () = async { let _ = reset.wait_for(|g| *g == Some(generation)).await; } => return Err(Error::Closed),
@@ -144,20 +143,23 @@ impl Driver {
                 () = async { if !backlog { self.shared.available.notified().await; } }, if writable => {
                     backlog = self.dispatch_batch(link)?;
                 }
-                packet = poll_fn(|cx| Pin::new(&mut link.reader).poll_next(cx)) => {
-                    let response = packet.ok_or(Error::Closed)??;
+                result = link.next_io() => {
+                    // Receiving a watch event can immediately enqueue another ACK.
+                    if !link.flush_pending && replay.is_empty() {
+                        replay_deadline = None;
+                    }
+                    let Some(response) = result? else { continue };
                     pinged = false;
                     heartbeat = interval.map(|d| Instant::now() + d);
                     if self.receive(link, response)? { return self.drain(link).await; }
                 }
-                result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if flush => result?,
                 () = at(heartbeat) => {
                     let delay = interval.expect("heartbeat enabled");
                     if pinged { return Err(Error::Timeout(delay)); }
                     pinged = true;
                     heartbeat = Some(Instant::now() + delay);
                     let sync = self.shared.sync.fetch_add(1, Ordering::Relaxed);
-                    enqueue(link, Request::new(request::PING, sync, None).finish()?)?;
+                    link.enqueue(Request::new(request::PING, sync, None).finish()?)?;
                 }
             }
         }
@@ -165,7 +167,7 @@ impl Driver {
 
     fn dispatch_batch(&mut self, link: &mut Link) -> Result<bool> {
         for _ in 0..BATCH {
-            if link.writer.write_buffer().len() >= HIGH_WATER || self.shared.slots.is_closed() {
+            if link.buffered() >= HIGH_WATER || self.shared.slots.is_closed() {
                 return Ok(true);
             }
             let command = self.shared.queue().pop_front();
@@ -198,12 +200,12 @@ impl Driver {
                                 Some(self.next_push_expiry.map_or(at, |old| old.min(at)));
                         }
                     }
-                    enqueue(link, packet)?;
+                    link.enqueue(packet)?;
                     self.pending.insert(sync, pending);
                 }
                 Command::Fire { packet, generation } => {
                     if generation.is_none_or(|g| g == self.generation) {
-                        enqueue(link, packet)?;
+                        link.enqueue(packet)?;
                     }
                 }
                 Command::Watch { key, reply, .. } => {
@@ -214,7 +216,7 @@ impl Driver {
                     let receiver = if let Some(sender) = self.watchers.get(&key) {
                         sender.subscribe()
                     } else {
-                        enqueue(link, watch_packet(request::WATCH, &key)?)?;
+                        link.enqueue(watch_packet(request::WATCH, &key)?)?;
                         let (sender, receiver) = watch::channel(None);
                         self.watchers.insert(key, sender);
                         receiver
@@ -270,7 +272,7 @@ impl Driver {
                     if key == SHUTDOWN && data == [0xc3] {
                         return Ok(true);
                     }
-                    enqueue(link, watch_packet(request::WATCH, key)?)?;
+                    link.enqueue(watch_packet(request::WATCH, key)?)?;
                 }
             }
         }
@@ -283,13 +285,13 @@ impl Driver {
             if key.as_ref() == SHUTDOWN || sender.receiver_count() > 0 {
                 return true;
             }
-            if link.writer.write_buffer().len() >= HIGH_WATER {
+            if link.buffered() >= HIGH_WATER {
                 self.shared.unsubscribed.notify_one();
                 return true;
             }
             if result.is_ok() {
                 result =
-                    watch_packet(request::UNWATCH, key).and_then(|packet| enqueue(link, packet));
+                    watch_packet(request::UNWATCH, key).and_then(|packet| link.enqueue(packet));
             }
             false
         });
@@ -333,15 +335,18 @@ impl Driver {
         timeout(limit, async {
             while !self.pending.is_empty() {
                 tokio::select! {
-                    packet = poll_fn(|cx| Pin::new(&mut link.reader).poll_next(cx)) => {
-                        self.receive(link, packet.ok_or(Error::Closed)??)?;
+                    result = link.next_io() => {
+                        if let Some(response) = result? {
+                            self.receive(link, response)?;
+                        }
                     }
-                    result = poll_fn(|cx| Pin::new(&mut link.writer).poll_flush(cx)), if !link.writer.write_buffer().is_empty() => result?,
                     () = self.shared.cancelled.notified() => self.prune(),
                 }
             }
-            poll_fn(|cx| Pin::new(&mut link.writer).poll_close(cx)).await
-        }).await.map_err(|_| Error::Timeout(limit))?
+            link.close().await
+        })
+        .await
+        .map_err(|_| Error::Timeout(limit))?
     }
 
     async fn reconnect(&mut self) -> Option<Link> {
