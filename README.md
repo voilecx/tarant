@@ -12,7 +12,7 @@ end to end, and stays out of your way.
 
 ```toml
 [dependencies]
-tarant = "0.6"
+tarant = "0.7"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```

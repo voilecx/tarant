@@ -6,11 +6,25 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-29
+
 ### Added
 
 - Enable the `tls` feature and set `ConnectOptions::tls` to verify the server
   against a PEM CA bundle and optionally authenticate with a client certificate.
   Reconnects use the same TLS settings. Plain TCP remains the default.
+- `Error::Tls` distinguishes TLS configuration and handshake rejections from
+  transient socket failures and preserves the underlying cause.
+
+### Changed
+
+- Large requests can reuse their encoded bytes instead of copying the entire
+  frame into a second buffer.
+
+### Fixed
+
+- Complete replies already buffered when a socket write fails are delivered
+  before the remaining requests are marked closed.
 
 ## [0.6.0] — 2026-12-26
 
@@ -236,7 +250,8 @@ First release.
 - Automatic reconnection with backoff: the handshake is replayed and every
   watcher re-subscribed.
 
-[Unreleased]: https://github.com/voilecx/tarant/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/voilecx/tarant/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/voilecx/tarant/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/voilecx/tarant/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/voilecx/tarant/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/voilecx/tarant/compare/v0.3.0...v0.4.0
